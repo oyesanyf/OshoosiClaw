@@ -8788,7 +8788,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -11199,9 +11199,9 @@ dependencies = [
 
 [[package]]
 name = "yara-x-fmt"
-version = "1.19.0"
+version = "1.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83816e1c9e083c6ee877317ab885b9e35f094ecb543b31ab9e0783104b212100"
+checksum = "542b49a1eca7bc2b8a670d9eed751efa877cad9b60cc5b890c507d56dcb2484a"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
