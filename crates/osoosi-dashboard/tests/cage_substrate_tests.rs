@@ -263,7 +263,11 @@ async fn test_all_six_cage_substrate_endpoints_and_journal_chain() {
     assert_eq!(conf_deny.voter_consensus, "CONSENSUS_DENY");
 
     // 5. POST /v1/cage/quarantine
-    let gov_sk = SigningKey::generate(&mut OsRng);
+    let gov_sk = {
+        let mut __sk_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed);
+        SigningKey::from_bytes(&__sk_seed)
+    };
     let gov_vk = gov_sk.verifying_key();
     let gov_kid = hex::encode(Sha256::digest(gov_vk.to_bytes()));
     sub.cage_key_manifest.register_key(&gov_kid, gov_vk);

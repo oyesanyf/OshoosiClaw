@@ -4373,6 +4373,8 @@ static ACTIVE_MAINTENANCE_LEASES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static MAINTENANCE_LEASE_EXPIRES_EPOCH_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TEST_MAINTENANCE_LEASE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn current_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -6251,6 +6253,9 @@ mod tests {
 
     #[test]
     fn test_sqlite_tamper_trigger_and_4_gate_maintenance_immunity() {
+        let _maint_lock = TEST_MAINTENANCE_LEASE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _lock = TEST_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp_dir =
             std::env::temp_dir().join(format!("osoosi_sql_tamper_test_{}", std::process::id()));
@@ -6327,6 +6332,9 @@ mod tests {
 
     #[test]
     fn test_local_mysql_tamper_guard_and_edr_exe_tamper_guard() {
+        let _maint_lock = TEST_MAINTENANCE_LEASE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _lock = TEST_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_research_defense_registry();
         KILLSWITCH_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);

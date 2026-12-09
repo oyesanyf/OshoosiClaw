@@ -74,7 +74,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 subtle = "2"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 ml-kem = { version = "0.3.2", features = ["getrandom"] }
 ml-dsa = "0.1.1"
@@ -136,7 +136,7 @@ smoltcp = { version = "0.11", features = ["std", "log", "medium-ethernet", "prot
 wintun = "0.4"
 managed = "0.8"
 ndarray = "0.16"
-parking_lot = "0.12"
+parking_lot = "0.13"
 wmi = "0.13"
 tokenizers = "0.19"
 tempfile = "3"

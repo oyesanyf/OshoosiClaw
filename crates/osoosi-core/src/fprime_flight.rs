@@ -1693,7 +1693,11 @@ mod tests {
         );
 
         let mut rng = rand::rngs::OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
 
         let ops = vec![
             SequencerOp::LockdownWfpAndEbpfFilters {
@@ -1741,7 +1745,11 @@ mod tests {
         let sequencer = SvcCmdSequencer::new();
 
         let mut rng = rand::rngs::OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
 
         let ops = vec![SequencerOp::HoldHardenedSafeModeUntilQuorumPromotion {
             min_bft_approvals: 3,
@@ -1758,9 +1766,21 @@ mod tests {
         let proposal_hash = [0x55; 32];
 
         // Generate 3 peer keys and sign
-        let peer1 = SigningKey::generate(&mut rng);
-        let peer2 = SigningKey::generate(&mut rng);
-        let peer3 = SigningKey::generate(&mut rng);
+        let peer1 = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
+        let peer2 = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
+        let peer3 = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
 
         let sig1 = peer1.sign(&proposal_hash);
         let sig2 = peer2.sign(&proposal_hash);

@@ -409,7 +409,11 @@ async fn test_attack_unpatched_and_unsupported_os_peers_blocked() {
 #[test]
 fn test_attack_master_node_membership_proof_forgery() {
     let mut csprng = rand::thread_rng();
-    let master_sk = SigningKey::generate(&mut csprng);
+    let master_sk = {
+        let mut __sk_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+        SigningKey::from_bytes(&__sk_seed)
+    };
     let master_pk_hex = hex::encode(master_sk.verifying_key().to_bytes());
 
     let (gate, _rx, memory, _tm) =
@@ -587,7 +591,11 @@ fn test_attack_false_positive_remediation_lifecycle() {
 #[test]
 fn test_attack_poisoned_threat_signature_tampered_payload() {
     let mut csprng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = {
+        let mut __sk_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+        SigningKey::from_bytes(&__sk_seed)
+    };
 
     let mut sig = ThreatSignature::new("node_alpha".to_string());
     sig.cve_id = Some("CVE-2024-1234".to_string());

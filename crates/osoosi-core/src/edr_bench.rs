@@ -158,7 +158,11 @@ impl Default for EdrBenchHarness {
 
 impl EdrBenchHarness {
     pub fn new() -> Self {
-        Self::with_signing_key(SigningKey::generate(&mut rand::rngs::OsRng))
+        Self::with_signing_key({
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        })
     }
 
     pub fn with_signing_key(signing_key: SigningKey) -> Self {

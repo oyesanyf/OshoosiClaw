@@ -272,11 +272,38 @@ fn challenge_4_multithreaded_flood_and_query_contention() {
     let _guard = TEST_MUTEX.lock();
     let engine = Arc::new(SiqueryEngine::new());
     let stop_signal = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(std::sync::Barrier::new(8 + 4));
+
+    // Spawn 4 concurrent reader threads running queries against siquery
+    let mut reader_handles = Vec::new();
+    for _ in 0..4 {
+        let engine_clone = Arc::clone(&engine);
+        let stop_clone = Arc::clone(&stop_signal);
+        let barrier_clone = Arc::clone(&start_barrier);
+        let handle = thread::spawn(move || {
+            barrier_clone.wait();
+            let mut queries_completed = 0;
+            loop {
+                let _ = engine_clone.execute_query(
+                    "SELECT target_path, pid FROM file_events ORDER BY time DESC LIMIT 50;",
+                );
+                queries_completed += 1;
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::yield_now();
+            }
+            queries_completed
+        });
+        reader_handles.push(handle);
+    }
 
     // Spawn 8 concurrent writer threads flood-recording events
     let mut writer_handles = Vec::new();
     for thread_idx in 0..8 {
+        let barrier_clone = Arc::clone(&start_barrier);
         let handle = thread::spawn(move || {
+            barrier_clone.wait();
             for i in 0..500 {
                 record_live_file_event(FileEventRecord {
                     target_path: format!("D:\\concurrent\\t{}_ev{}.log", thread_idx, i),
@@ -290,25 +317,6 @@ fn challenge_4_multithreaded_flood_and_query_contention() {
             }
         });
         writer_handles.push(handle);
-    }
-
-    // Spawn 4 concurrent reader threads running queries against siquery
-    let mut reader_handles = Vec::new();
-    for _ in 0..4 {
-        let engine_clone = Arc::clone(&engine);
-        let stop_clone = Arc::clone(&stop_signal);
-        let handle = thread::spawn(move || {
-            let mut queries_completed = 0;
-            while !stop_clone.load(Ordering::Relaxed) {
-                let _ = engine_clone.execute_query(
-                    "SELECT target_path, pid FROM file_events ORDER BY time DESC LIMIT 50;",
-                );
-                queries_completed += 1;
-                thread::yield_now();
-            }
-            queries_completed
-        });
-        reader_handles.push(handle);
     }
 
     // Wait for all writers to finish

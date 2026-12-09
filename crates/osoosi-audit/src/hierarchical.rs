@@ -211,7 +211,11 @@ impl Default for HierarchicalMerkleRegistry {
 
 impl HierarchicalMerkleRegistry {
     pub fn new() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
 
         let registry = Self {
@@ -1244,7 +1248,12 @@ mod tests {
         );
 
         // Attack Scenario 3: Substituted public key
-        let other_key = SigningKey::generate(&mut OsRng).verifying_key();
+        let other_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        }
+        .verifying_key();
         let mut tampered_pk_anchor = anchor.clone();
         tampered_pk_anchor.public_key = hex::encode(other_key.to_bytes());
         assert!(

@@ -786,6 +786,9 @@ mod tests {
 
     #[test]
     fn test_cedar_mysql_and_sqlite_and_edr_exe_tamper_guard() {
+        let _maint_lock = crate::breakout_defense::TEST_MAINTENANCE_LEASE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = CedarMySqlGuard::new().expect("CedarMySqlGuard must compile policies");
 
         // 1. Rogue agent attempting to unlink /var/lib/mysql/osoosi_edr/ingested_research_defense_rules.ibd -> DENY

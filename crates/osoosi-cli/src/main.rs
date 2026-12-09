@@ -4345,7 +4345,11 @@ async fn handle_grant_access() -> anyhow::Result<()> {
         {
             use ed25519_dalek::{Signer, SigningKey, Verifier};
             let mut csprng = rand::thread_rng();
-            let signing_key = SigningKey::generate(&mut csprng);
+            let signing_key = {
+                let mut __sk_seed = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+                SigningKey::from_bytes(&__sk_seed)
+            };
             let verifying_key = signing_key.verifying_key();
 
             let data = b"Oshoosi Pure-Rust Cryptographic Validation";

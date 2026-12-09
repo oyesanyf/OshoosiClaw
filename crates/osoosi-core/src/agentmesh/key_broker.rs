@@ -127,7 +127,7 @@ impl OsProtectedKeyBroker {
         let p256_bytes = p256_key.to_bytes();
         let enc_p256 = DpapiProtector::protect(&p256_bytes, optional_entropy)?;
 
-        let ed_key = EdSigningKey::generate(&mut OsRng);
+        let ed_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); EdSigningKey::from_bytes(&__sk_seed) };
         let ed_bytes = ed_key.to_bytes();
         let enc_ed = DpapiProtector::protect(&ed_bytes, optional_entropy)?;
 

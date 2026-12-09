@@ -604,7 +604,11 @@ mod tests {
     #[test]
     fn test_threat_signature_sign_and_verify_json_roundtrip() {
         let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        };
 
         let mut sig = ThreatSignature::new("did:key:z6MkuTestNode123".to_string());
         sig.process_name = Some("systeminfo.exe".to_string());

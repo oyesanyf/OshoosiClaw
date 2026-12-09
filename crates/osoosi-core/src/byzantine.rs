@@ -802,7 +802,11 @@ mod tests {
     fn two_host_witness_resolves_stalemate() {
         use ed25519_dalek::Signer;
         let mut csprng = rand::thread_rng();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            ed25519_dalek::SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
         let pubkey_hex = hex::encode(verifying_key.to_bytes());
 
@@ -899,7 +903,11 @@ mod tests {
     fn two_host_tampered_witness_sig_ignored() {
         use ed25519_dalek::Signer;
         let mut csprng = rand::thread_rng();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            ed25519_dalek::SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
         let pubkey_hex = hex::encode(verifying_key.to_bytes());
 
@@ -944,7 +952,11 @@ mod tests {
     fn two_host_mismatched_policy_witness_ignored() {
         use ed25519_dalek::Signer;
         let mut csprng = rand::thread_rng();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            ed25519_dalek::SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
         let pubkey_hex = hex::encode(verifying_key.to_bytes());
 
@@ -988,7 +1000,11 @@ mod tests {
     fn two_host_future_dated_witness_ignored() {
         use ed25519_dalek::Signer;
         let mut csprng = rand::thread_rng();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            ed25519_dalek::SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
         let pubkey_hex = hex::encode(verifying_key.to_bytes());
 
@@ -1032,7 +1048,11 @@ mod tests {
     fn two_host_freshest_witness_vote_precedence() {
         use ed25519_dalek::Signer;
         let mut csprng = rand::thread_rng();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let signing_key = {
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+            ed25519_dalek::SigningKey::from_bytes(&__sk_seed)
+        };
         let verifying_key = signing_key.verifying_key();
         let pubkey_hex = hex::encode(verifying_key.to_bytes());
 
