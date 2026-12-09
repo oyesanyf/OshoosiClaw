@@ -1,11 +1,13 @@
 name: Multi-Developer Invariant Gate & Automated Code Review
 
 on:
-  pull_request_target:
+  pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-permissions: read-all
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -14,6 +16,7 @@ jobs:
   auto-review:
     name: Repository Invariant Gate & Peer Review
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: read
       pull-requests: write
@@ -36,6 +39,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "workflow_dispatch without PR context; nothing to review."
+            exit 0
+          fi
           echo "Inspecting PR #${PR_NUMBER} by @${PR_AUTHOR} (association: ${PR_ASSOCIATION}, head: ${PR_HEAD_SHA}, ref: ${PR_HEAD_REF}, repo: ${PR_HEAD_REPO})..."
 
           # Fetch changed files list from GitHub REST API
