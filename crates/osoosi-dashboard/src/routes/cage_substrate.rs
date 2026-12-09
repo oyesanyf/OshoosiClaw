@@ -864,7 +864,11 @@ impl CageSubstrateState {
     }
 
     pub fn with_state_dir(state_dir: PathBuf) -> Self {
-        let signing_key = Arc::new(SigningKey::generate(&mut OsRng));
+        let signing_key = Arc::new({
+            let mut __sk_seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed);
+            SigningKey::from_bytes(&__sk_seed)
+        });
         let verifying_key = signing_key.verifying_key();
         let pub_bytes = verifying_key.to_bytes();
         let ed25519_kid = hex::encode(Sha256::digest(pub_bytes));

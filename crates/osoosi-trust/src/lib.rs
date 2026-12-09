@@ -82,7 +82,11 @@ impl TrustManager {
                 .unwrap_or(false);
         let signing_key = if is_test_env {
             let mut csprng = rand::thread_rng();
-            SigningKey::generate(&mut csprng)
+            {
+                let mut __sk_seed = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+                SigningKey::from_bytes(&__sk_seed)
+            }
         } else {
             let key_path = std::path::Path::new("database").join("node_identity.key");
             if key_path.exists() {
@@ -94,7 +98,11 @@ impl TrustManager {
                     }
                     _ => {
                         let mut csprng = rand::thread_rng();
-                        let key = SigningKey::generate(&mut csprng);
+                        let key = {
+                            let mut __sk_seed = [0u8; 32];
+                            rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+                            SigningKey::from_bytes(&__sk_seed)
+                        };
                         let _ = std::fs::create_dir_all("database");
                         let _ = std::fs::write(&key_path, key.to_bytes());
                         key
@@ -102,7 +110,11 @@ impl TrustManager {
                 }
             } else {
                 let mut csprng = rand::thread_rng();
-                let key = SigningKey::generate(&mut csprng);
+                let key = {
+                    let mut __sk_seed = [0u8; 32];
+                    rand::RngCore::fill_bytes(&mut csprng, &mut __sk_seed);
+                    SigningKey::from_bytes(&__sk_seed)
+                };
                 let _ = std::fs::create_dir_all("database");
                 let _ = std::fs::write(&key_path, key.to_bytes());
                 key

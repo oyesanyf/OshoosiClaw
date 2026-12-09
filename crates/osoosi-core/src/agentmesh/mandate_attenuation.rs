@@ -740,8 +740,8 @@ mod tests {
 
     #[test]
     fn test_root_mandate_creation() {
-        let root_key = SigningKey::generate(&mut OsRng);
-        let holder_key = SigningKey::generate(&mut OsRng);
+        let root_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let holder_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
         let mut services = BTreeSet::new();
         services.insert("mcp://calc".to_string());
         services.insert("mcp://echo".to_string());
@@ -768,9 +768,9 @@ mod tests {
 
     #[test]
     fn test_monotonic_attenuation_success() {
-        let root_key = SigningKey::generate(&mut OsRng);
-        let holder1_key = SigningKey::generate(&mut OsRng);
-        let child1_key = SigningKey::generate(&mut OsRng);
+        let root_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let holder1_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let child1_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let mut root_services = BTreeSet::new();
         root_services.insert("mcp://calc".to_string());
@@ -816,9 +816,9 @@ mod tests {
 
     #[test]
     fn test_privilege_escalation_rejected() {
-        let root_key = SigningKey::generate(&mut OsRng);
-        let holder_key = SigningKey::generate(&mut OsRng);
-        let child_key = SigningKey::generate(&mut OsRng);
+        let root_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let holder_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let child_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let mut root_services = BTreeSet::new();
         root_services.insert("mcp://calc".to_string());
@@ -888,8 +888,8 @@ mod tests {
 
     #[test]
     fn test_segregated_rights() {
-        let root_key = SigningKey::generate(&mut OsRng);
-        let pub_key = SigningKey::generate(&mut OsRng);
+        let root_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let pub_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let mut publish = BTreeSet::new();
         publish.insert("mcp://octopus/doc_extractor".to_string());
@@ -921,10 +921,10 @@ mod tests {
 
     #[test]
     fn test_multi_hop_delegation_chain() {
-        let k0 = SigningKey::generate(&mut OsRng);
-        let k1 = SigningKey::generate(&mut OsRng);
-        let k2 = SigningKey::generate(&mut OsRng);
-        let k3 = SigningKey::generate(&mut OsRng);
+        let k0 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let k1 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let k2 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let k3 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let mut s = BTreeSet::new();
         s.insert("mcp://calc".to_string());
@@ -972,9 +972,9 @@ mod tests {
 
     #[test]
     fn test_tampered_link_rejected() {
-        let k0 = SigningKey::generate(&mut OsRng);
-        let k1 = SigningKey::generate(&mut OsRng);
-        let k2 = SigningKey::generate(&mut OsRng);
+        let k0 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let k1 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let k2 = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let mut s = BTreeSet::new();
         s.insert("mcp://calc".to_string());

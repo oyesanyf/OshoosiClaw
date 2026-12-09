@@ -540,8 +540,8 @@ mod tests {
 
     #[test]
     fn test_pqc_handshake_and_symmetric_frame_encryption() {
-        let alice_key = SigningKey::generate(&mut OsRng);
-        let bob_key = SigningKey::generate(&mut OsRng);
+        let alice_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
+        let bob_key = { let mut __sk_seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut OsRng, &mut __sk_seed); SigningKey::from_bytes(&__sk_seed) };
 
         let alice_transport = AgentMeshWanTransport::new(alice_key);
         let bob_transport = AgentMeshWanTransport::new(bob_key.clone());
