@@ -674,7 +674,17 @@ mod tests {
             resolve_fixture_path(Path::new("benchmarks/tasks/OSHOOSI-BENCH-2026-0042.json"));
         let content = std::fs::read_to_string(&task_path)
             .unwrap_or_else(|_| panic!("Failed to read benchmark task at {}", task_path.display()));
-        serde_json::from_str(&content).expect("Valid task JSON")
+        let mut task: EdrBenchTask = serde_json::from_str(&content).expect("Valid task JSON");
+        // Unoptimized debug builds under parallel `cargo test` CPU contention
+        // can exceed the 150ms release YARA-X compile budget on shared CI VMs.
+        #[cfg(debug_assertions)]
+        {
+            task.resource_bounds.max_compile_time_ms =
+                task.resource_bounds.max_compile_time_ms.max(5_000);
+            task.resource_bounds.max_scan_latency_us =
+                task.resource_bounds.max_scan_latency_us.max(500_000);
+        }
+        task
     }
 
     #[test]
