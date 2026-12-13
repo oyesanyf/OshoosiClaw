@@ -130,7 +130,7 @@ aya = "0.13"
 evalexpr = "13.1.0"
 ipnetwork = "0.21.1"
 bloomfilter = "1.0.9"
-libloading = "0.8"
+libloading = "0.9"
 yara-x = "1.24.0"
 smoltcp = { version = "0.11", features = ["std", "log", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp"] }
 wintun = "0.4"
