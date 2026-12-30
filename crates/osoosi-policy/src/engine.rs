@@ -2134,9 +2134,7 @@ impl PolicyEngine {
                         .ok()
                         .map(|k| k.start_time_ticks)
                 })
-                .unwrap_or_else(|| {
-                    (event.timestamp.timestamp_nanos_opt().unwrap_or(0) / 100) as u64
-                });
+                .unwrap_or((event.timestamp.timestamp_nanos_opt().unwrap_or(0) / 100) as u64);
 
             let target = ProcessInstanceKey::new(pid, start_time_ticks);
             let trigger_reason = signature

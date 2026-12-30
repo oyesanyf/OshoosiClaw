@@ -81,13 +81,13 @@ ml-dsa = "0.1.1"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 # nexus-shield = { version = "0.4.4", default-features = false }
 dotscope = "0.1"
-wasmtime = "48.0.10"
+wasmtime = "48.0.12"
 iced-x86 = "1"
 rand = "0.8"
 rand_distr = "0.4"
 fastrand = "2"
 zeroize = { version = "1", features = ["derive"] }
-wasmtime-wasi = "48.0.10"
+wasmtime-wasi = "48.0.12"
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 bytes = "1"

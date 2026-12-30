@@ -203,3 +203,12 @@ patch_hayabusa*.py
 fix_hayabusa.py
 
 quarantine_journal.json
+
+# ArXiv-to-Code embedded Python build & cache artifacts
+python/generated/
+python/.lake/
+python/formal/lean4/.lake/
+python/rust/arxiv-verifier-engine/target/
+python/.mypy_cache/
+python/.ruff_cache/
+python/.arxiv_to_code_elites/

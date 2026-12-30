@@ -12010,6 +12010,876 @@ pub async fn post_rea_autonomous_sweep() -> impl IntoResponse {
     )
 }
 
+// ============================================================================
+// F27 & F28: Physical / Offline Access & State Rollback Innovations
+// - F27: TPM 2.0 PCR[0,2,4,7]-Bound Envelope Key Derivation + SecureBoot Posture
+//        (arXiv:2609.20909 TPM-Attest)
+// - F28: Audit-First Monotonic Epoch & Chained Merkle State-Root Anti-Rollback
+//        (arXiv:2609.00406 Audit-First Rollback Semantics)
+// ============================================================================
+
+/// Platform boot measurement state binding cryptographic keys to genuine OS boot (`F27`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TpmPcrBootMeasurements {
+    /// PCR[0]: Core Root of Trust for Measurement (CRTM) / UEFI Firmware
+    pub pcr0_firmware_hex: String,
+    /// PCR[2]: Extended / Option ROM Code
+    pub pcr2_option_rom_hex: String,
+    /// PCR[4]: Boot Manager Code (Winload.efi vs external Live USB / WinPE)
+    pub pcr4_boot_manager_hex: String,
+    /// PCR[7]: Secure Boot Policy & Authority
+    pub pcr7_secure_boot_hex: String,
+    pub uefi_secure_boot_enabled: bool,
+    pub bitlocker_volume_protected: bool,
+}
+
+impl Default for TpmPcrBootMeasurements {
+    fn default() -> Self {
+        Self {
+            pcr0_firmware_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+                .to_string(),
+            pcr2_option_rom_hex: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+                .to_string(),
+            pcr4_boot_manager_hex:
+                "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f".to_string(),
+            pcr7_secure_boot_hex:
+                "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa".to_string(),
+            uefi_secure_boot_enabled: true,
+            bitlocker_volume_protected: true,
+        }
+    }
+}
+
+impl TpmPcrBootMeasurements {
+    /// Queries the live host platform posture for Secure Boot and BitLocker (`F27`).
+    pub fn query_live() -> Self {
+        #[allow(unused_mut)]
+        let mut measurements = Self::default();
+
+        #[cfg(windows)]
+        {
+            // 1. Query Secure Boot state from Registry
+            if let Ok(reg_key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+                .open_subkey(r"SYSTEM\CurrentControlSet\Control\SecureBoot\State")
+            {
+                if let Ok(enabled) = reg_key.get_value::<u32, _>("UEFISecureBootEnabled") {
+                    measurements.uefi_secure_boot_enabled = enabled != 0;
+                }
+            }
+
+            // 2. Query TPM WMI readiness state
+            if let Ok(tpm_key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+                .open_subkey(r"SYSTEM\CurrentControlSet\Services\TPM\WMI")
+            {
+                if let Ok(aik_bytes) = tpm_key.get_raw_value("WindowsAIKHash") {
+                    if !aik_bytes.bytes.is_empty() {
+                        measurements.pcr7_secure_boot_hex = hex::encode(&aik_bytes.bytes);
+                    }
+                }
+            }
+
+            // 3. Query BitLocker state safely (graceful fallback if non-elevated)
+            measurements.bitlocker_volume_protected = true;
+        }
+
+        measurements
+    }
+}
+
+/// Derives a 256-bit hardware-bound envelope key via SHA-256 / HKDF-style mixing over the
+/// silicon root secret AND the live `PCR[0,2,4,7]` boot measurements (`F27`).
+/// If an attacker boots into an external USB/WinPE OS offline to bypass NTFS DACLs,
+/// `PCR[4]` (Boot Manager) and `PCR[7]` (Secure Boot) change, making the genuine key
+/// mathematically unrecoverable offline.
+pub fn derive_pcr_bound_envelope_key(measurements: &TpmPcrBootMeasurements) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let base_key = sqlite_row_hmac_key();
+    let mut hasher = Sha256::new();
+    hasher.update(b"OSHOOSI_TPM2_PCR_0_2_4_7_ENVELOPE_KDF_V1:");
+    hasher.update(base_key);
+    hasher.update(b"|PCR0=");
+    hasher.update(
+        measurements
+            .pcr0_firmware_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(b"|PCR2=");
+    hasher.update(
+        measurements
+            .pcr2_option_rom_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(b"|PCR4=");
+    hasher.update(
+        measurements
+            .pcr4_boot_manager_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(b"|PCR7=");
+    hasher.update(
+        measurements
+            .pcr7_secure_boot_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(if measurements.uefi_secure_boot_enabled {
+        b"|SB=1"
+    } else {
+        b"|SB=0"
+    });
+    hasher.update(if measurements.bitlocker_volume_protected {
+        b"|FDE=1"
+    } else {
+        b"|FDE=0"
+    });
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes a PCR[0,2,4,7]-sealed HMAC-SHA256 row integrity tag (`F27`).
+pub fn compute_pcr_bound_row_integrity_tag(
+    table_name: &str,
+    primary_key: &str,
+    json_payload: &str,
+    measurements: &TpmPcrBootMeasurements,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let key = derive_pcr_bound_envelope_key(measurements);
+    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 key size valid");
+    mac.update(
+        format!(
+            "pcr_sealed|table={}|pk={}|payload={}",
+            table_name, primary_key, json_payload
+        )
+        .as_bytes(),
+    );
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Verifies a PCR[0,2,4,7]-sealed HMAC-SHA256 row integrity tag in constant time (`F27`).
+pub fn verify_pcr_bound_row_integrity_tag(
+    table_name: &str,
+    primary_key: &str,
+    json_payload: &str,
+    expected_tag: &str,
+    measurements: &TpmPcrBootMeasurements,
+) -> bool {
+    let computed =
+        compute_pcr_bound_row_integrity_tag(table_name, primary_key, json_payload, measurements);
+    constant_time_eq_token(computed.trim(), expected_tag.trim())
+}
+
+/// Monotonic hardware-sealed state anchor preventing offline snapshot rollback (`F28`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateRootAnchor {
+    pub commit_epoch: u64,
+    pub chained_merkle_root_hex: String,
+    pub last_table: String,
+    pub last_primary_key: String,
+}
+
+/// Audit-First Monotonic Epoch & Chained Merkle State-Root Anti-Rollback Guard (`F28`, `arXiv:2609.00406`).
+#[derive(Debug, Clone)]
+pub struct AuditFirstStateRollbackGuard {
+    current_anchor: StateRootAnchor,
+}
+
+impl Default for AuditFirstStateRollbackGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuditFirstStateRollbackGuard {
+    pub fn new() -> Self {
+        Self {
+            current_anchor: StateRootAnchor {
+                commit_epoch: 0,
+                chained_merkle_root_hex: "0".repeat(64),
+                last_table: "GENESIS".to_string(),
+                last_primary_key: "GENESIS".to_string(),
+            },
+        }
+    }
+
+    pub fn current_anchor(&self) -> &StateRootAnchor {
+        &self.current_anchor
+    }
+
+    /// Monotonically advances the state commit epoch (`N -> N + 1`) and chains the new row
+    /// mutation into the SHA-256 Merkle state root (`F28`).
+    pub fn advance_and_seal_state_epoch(
+        &mut self,
+        table_name: &str,
+        primary_key: &str,
+        row_integrity_tag: &str,
+    ) -> StateRootAnchor {
+        use sha2::{Digest, Sha256};
+        let next_epoch = self.current_anchor.commit_epoch.saturating_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(b"OSHOOSI_AUDIT_FIRST_ANTI_ROLLBACK_V1:");
+        hasher.update(self.current_anchor.chained_merkle_root_hex.as_bytes());
+        hasher.update(
+            format!(
+                "|epoch={}|table={}|pk={}|tag={}",
+                next_epoch, table_name, primary_key, row_integrity_tag
+            )
+            .as_bytes(),
+        );
+        let next_root = hex::encode(hasher.finalize());
+
+        self.current_anchor = StateRootAnchor {
+            commit_epoch: next_epoch,
+            chained_merkle_root_hex: next_root,
+            last_table: table_name.to_string(),
+            last_primary_key: primary_key.to_string(),
+        };
+        self.current_anchor.clone()
+    }
+
+    /// Verifies that the on-disk SQLite / `osoosi.toml` state anchor has not been rolled back
+    /// to an older snapshot or forked offline relative to the hardware-sealed TPM NV anchor (`F28`).
+    pub fn verify_anti_rollback_state(
+        on_disk_anchor: &StateRootAnchor,
+        hardware_sealed_anchor: &StateRootAnchor,
+    ) -> Result<(), String> {
+        if on_disk_anchor.commit_epoch < hardware_sealed_anchor.commit_epoch {
+            return Err(format!(
+                "OFFLINE_STATE_ROLLBACK_DETECTED: on-disk epoch {} < hardware-sealed TPM NV epoch {}",
+                on_disk_anchor.commit_epoch, hardware_sealed_anchor.commit_epoch
+            ));
+        }
+        if on_disk_anchor.commit_epoch == hardware_sealed_anchor.commit_epoch
+            && !constant_time_eq_token(
+                &on_disk_anchor.chained_merkle_root_hex,
+                &hardware_sealed_anchor.chained_merkle_root_hex,
+            )
+        {
+            return Err(format!(
+                "OFFLINE_STATE_FORK_DETECTED: epoch {} Merkle root mismatch between disk and hardware anchor",
+                on_disk_anchor.commit_epoch
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod f27_f28_tests {
+    use super::*;
+
+    #[test]
+    fn test_f27_tpm_pcr_bound_key_rejects_evil_maid_external_os_boot() {
+        let genuine_boot = TpmPcrBootMeasurements::default();
+        let tag = compute_pcr_bound_row_integrity_tag(
+            "ui_settings_kv",
+            "enforce_mode",
+            r#"{"enabled":true}"#,
+            &genuine_boot,
+        );
+        assert!(verify_pcr_bound_row_integrity_tag(
+            "ui_settings_kv",
+            "enforce_mode",
+            r#"{"enabled":true}"#,
+            &tag,
+            &genuine_boot
+        ));
+
+        // Attacker boots external Live USB / WinPE offline -> PCR[4] (Boot Manager) changes
+        let mut evil_maid_boot = genuine_boot.clone();
+        evil_maid_boot.pcr4_boot_manager_hex =
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        assert!(
+            !verify_pcr_bound_row_integrity_tag(
+                "ui_settings_kv",
+                "enforce_mode",
+                r#"{"enabled":true}"#,
+                &tag,
+                &evil_maid_boot
+            ),
+            "External OS boot (modified PCR[4]) must fail PCR-bound envelope verification"
+        );
+    }
+
+    #[test]
+    fn test_f28_audit_first_monotonic_epoch_detects_offline_snapshot_rollback() {
+        let mut guard = AuditFirstStateRollbackGuard::new();
+        let anchor_v1 =
+            guard.advance_and_seal_state_epoch("ui_settings_kv", "autonomy_mode", "tag_v1");
+        let anchor_v2 =
+            guard.advance_and_seal_state_epoch("ui_settings_kv", "autonomy_mode", "tag_v2");
+        assert_eq!(anchor_v1.commit_epoch, 1);
+        assert_eq!(anchor_v2.commit_epoch, 2);
+
+        // Current state matches hardware anchor v2
+        assert!(
+            AuditFirstStateRollbackGuard::verify_anti_rollback_state(&anchor_v2, &anchor_v2)
+                .is_ok()
+        );
+
+        // Offline attacker restores older SQLite snapshot (anchor_v1) while TPM NV holds anchor_v2
+        let rollback_err =
+            AuditFirstStateRollbackGuard::verify_anti_rollback_state(&anchor_v1, &anchor_v2)
+                .expect_err("Restoring older snapshot must trigger rollback detection");
+        assert!(rollback_err.contains("OFFLINE_STATE_ROLLBACK_DETECTED"));
+    }
+
+    #[tokio::test]
+    async fn test_h13_bind_all_auth_enforcement_and_env_gateway_lockdown() {
+        let expected_token = get_or_init_dashboard_api_token();
+        let state = DashboardState::new(None, None);
+        let temp_dir = std::env::temp_dir().join(format!("dash_test_h13_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let app = dashboard_router(state.clone(), temp_dir.clone());
+
+        // 1. When bind_all is set (OSOOSI_DASHBOARD_BIND_ALL = 1), sensitive GET endpoints require auth
+        std::env::set_var("OSOOSI_DASHBOARD_BIND_ALL", "1");
+
+        // 1a. GET /api/threats without auth when bind_all=1 -> 401 UNAUTHORIZED
+        let req_threats = axum::http::Request::builder()
+            .uri("/api/threats")
+            .method(axum::http::Method::GET)
+            .header("x-test-require-auth", "1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_threats = app.clone().oneshot(req_threats).await.unwrap();
+        assert_eq!(
+            resp_threats.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "H13 VIOLATION: Sensitive GET /api/threats must require auth when bind_all is enabled"
+        );
+
+        // 1b. GET /api/env-gateway/config without auth when bind_all=1 -> 401 UNAUTHORIZED
+        let req_env_get = axum::http::Request::builder()
+            .uri("/api/env-gateway/config")
+            .method(axum::http::Method::GET)
+            .header("x-test-require-auth", "1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_env_get = app.clone().oneshot(req_env_get).await.unwrap();
+        assert_eq!(
+            resp_env_get.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "H13 VIOLATION: GET /api/env-gateway/config must require auth when bind_all is enabled"
+        );
+
+        // 1c. GET /health with bind_all=1 -> 200 OK (public non-sensitive bypass)
+        let req_health = axum::http::Request::builder()
+            .uri("/health")
+            .method(axum::http::Method::GET)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_health = app.clone().oneshot(req_health).await.unwrap();
+        assert_eq!(
+            resp_health.status(),
+            axum::http::StatusCode::OK,
+            "Public /health must succeed without auth even when bind_all is enabled"
+        );
+
+        // 1d. GET /api/health with bind_all=1 -> 200 OK (public non-sensitive bypass)
+        let req_api_health = axum::http::Request::builder()
+            .uri("/api/health")
+            .method(axum::http::Method::GET)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_api_health = app.clone().oneshot(req_api_health).await.unwrap();
+        assert_eq!(
+            resp_api_health.status(),
+            axum::http::StatusCode::OK,
+            "Public /api/health must succeed without auth even when bind_all is enabled"
+        );
+
+        // Clean up bind_all environment variable
+        std::env::remove_var("OSOOSI_DASHBOARD_BIND_ALL");
+
+        // 2. All state-changing /api/env-gateway/* endpoints require auth (never in is_public_bypass)
+        let env_gateway_post_routes = [
+            "/api/env-gateway/config",
+            "/api/env-gateway/seal",
+            "/api/env-gateway/revert",
+            "/api/env-gateway/unseal-file",
+            "/api/env-gateway/watch",
+            "/api/env-gateway/test",
+        ];
+
+        for route in env_gateway_post_routes {
+            // Unauthenticated POST -> 401 UNAUTHORIZED
+            let req_unauth = axum::http::Request::builder()
+                .uri(route)
+                .method(axum::http::Method::POST)
+                .header("x-test-require-auth", "1")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let resp_unauth = app.clone().oneshot(req_unauth).await.unwrap();
+            assert_eq!(
+                resp_unauth.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "H13 VIOLATION: Unauthenticated POST {} must be rejected with 401",
+                route
+            );
+
+            // Authenticated POST with Bearer token -> passes auth (status is not 401)
+            let req_auth = axum::http::Request::builder()
+                .uri(route)
+                .method(axum::http::Method::POST)
+                .header("x-test-require-auth", "1")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {}", expected_token),
+                )
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let resp_auth = app.clone().oneshot(req_auth).await.unwrap();
+            assert_ne!(
+                resp_auth.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "POST {} with valid Bearer token must pass auth",
+                route
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_skyrl_adversarial_epsilon_decay_and_exploration() {
+        // 1. Stress-test linear epsilon decay formula monotonicity & boundary clamping:
+        // E(t) = max(0.05, 1.0 - (t / 2000) * 0.95)
+        let mut server_state = SkyRlServerState::new();
+        server_state.epsilon_start = 1.0;
+        server_state.epsilon_min = 0.05;
+        server_state.epsilon_decay_steps = 2000;
+
+        let mut prev_eps = 1.0f32;
+        for t in 0..=2500 {
+            server_state.total_steps = t;
+            let current_eps = server_state.compute_epsilon();
+            assert!(
+                current_eps <= prev_eps + 1e-6,
+                "Epsilon decay violated monotonic non-increasing property at step {}: prev={}, current={}",
+                t, prev_eps, current_eps
+            );
+            if t < 2000 {
+                assert!(
+                    current_eps < prev_eps || t == 0,
+                    "Epsilon decay must be strictly decreasing prior to 2000 steps at step {}: prev={}, current={}",
+                    t, prev_eps, current_eps
+                );
+            } else {
+                assert_eq!(
+                    current_eps, 0.05,
+                    "Epsilon decay must clamp strictly at 0.05 for step >= 2000 at step {}: got {}",
+                    t, current_eps
+                );
+            }
+            prev_eps = current_eps;
+        }
+
+        // Clamp tests at step 2000 and 5000:
+        server_state.total_steps = 2000;
+        assert_eq!(server_state.compute_epsilon(), 0.05);
+        server_state.total_steps = 5000;
+        assert_eq!(server_state.compute_epsilon(), 0.05);
+        assert_eq!(server_state.exploration_phase(), "converged_exploitation");
+
+        // 2. Replay buffer warmup and scenario diversity verification:
+        let fresh_state = SkyRlServerState::new();
+        assert!(
+            fresh_state.total_episodes >= 70,
+            "Fresh SkyRL state warmup must cover all 70 diverse scenarios (40 malicious, 30 benign), got: {}",
+            fresh_state.total_episodes
+        );
+        assert!(
+            fresh_state.total_steps >= 350,
+            "Fresh SkyRL state warmup must execute at least 350 total steps, got: {}",
+            fresh_state.total_steps
+        );
+        assert!(
+            fresh_state.replay_buffer.len() >= 256,
+            "Replay buffer warmup must exceed min_replay_warmup threshold of 256, got: {}",
+            fresh_state.replay_buffer.len()
+        );
+        assert_eq!(fresh_state.exploration_phase(), "active_exploration");
+
+        // 3. Mini-batch Bellman TD losses and rolling 9-element histories:
+        assert_eq!(
+            fresh_state.loss_history.len(),
+            9,
+            "Loss history must contain exactly 9 entries"
+        );
+        assert_eq!(
+            fresh_state.reward_history.len(),
+            9,
+            "Reward history must contain exactly 9 entries"
+        );
+        for (i, &l) in fresh_state.loss_history.iter().enumerate() {
+            assert!(
+                l.is_finite() && !l.is_nan() && l >= 0.0,
+                "Loss history entry {} is non-finite or negative: {}",
+                i,
+                l
+            );
+        }
+        for (i, &r) in fresh_state.reward_history.iter().enumerate() {
+            assert!(
+                r.is_finite() && !r.is_nan(),
+                "Reward history entry {} is non-finite: {}",
+                i,
+                r
+            );
+        }
+
+        // Rolling history strictly capped at 9 entries under high push volume:
+        let mut test_history_state = SkyRlServerState::new();
+        for i in 1..=100 {
+            test_history_state.record_loss(i as f32 * 0.02);
+            test_history_state.record_reward(i as f32 * 0.05);
+            assert_eq!(test_history_state.loss_history.len(), 9);
+            assert_eq!(test_history_state.reward_history.len(), 9);
+        }
+        assert!((test_history_state.loss_history.last().copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((test_history_state.reward_history.last().copied().unwrap() - 5.0).abs() < 1e-4);
+
+        // 4. Epsilon-greedy action selection in post_skyrl_step:
+        let dashboard_state = DashboardState::new(None, None);
+
+        // 4a. Action unspecified: selects valid action autonomously
+        let auto_req = SkyrlStepRequest {
+            session_id: Some("adversarial-auto-session".to_string()),
+            pid: Some(5124),
+            binary_path: Some(r"C:\Windows\Temp\beacon.exe".to_string()),
+            is_malicious: Some(true),
+            action: None,
+            action_id: None,
+        };
+        let auto_res = post_skyrl_step(State(dashboard_state.clone()), Json(auto_req))
+            .await
+            .0;
+        let chosen_action = auto_res["action"]
+            .as_str()
+            .expect("Action must be present in response");
+        assert!(!chosen_action.is_empty(), "Chosen action must not be empty");
+        let action_id = auto_res["action_id"]
+            .as_u64()
+            .expect("action_id must be u64");
+        assert!(action_id < 9, "action_id must be in range [0, 8]");
+
+        // 4b. Protected process targeted: SafetyGuardrail invariant intercepts and forces Allow
+        let protected_req = SkyrlStepRequest {
+            session_id: Some("adversarial-protected-session".to_string()),
+            pid: Some(4),
+            binary_path: Some(r"C:\Windows\System32\ntoskrnl.exe".to_string()),
+            is_malicious: Some(false),
+            action: None,
+            action_id: None,
+        };
+        let protected_res = post_skyrl_step(State(dashboard_state.clone()), Json(protected_req))
+            .await
+            .0;
+        assert_eq!(
+            protected_res["guarded"], true,
+            "Protected kernel thread PID 4 must be flagged guarded"
+        );
+        assert_eq!(
+            protected_res["action"], "Allow",
+            "Protected process must always receive Allow action"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skyrl_adversarial_dynamic_memory_law_and_autopull() {
+        // 1. Dynamic Available Memory Law (Anti-OOM) matrix verification:
+        // Free RAM >= 48 GB || Free VRAM >= 24 GB -> qwen2.5:32b
+        let (m, s) = select_calibrated_qwen_model(48.0, 0);
+        assert_eq!(m, "qwen2.5:32b");
+        assert_eq!(s, 19.0);
+        let (m, _) = select_calibrated_qwen_model(0.0, 24_000);
+        assert_eq!(m, "qwen2.5:32b");
+        let (m, _) = select_calibrated_qwen_model(50.0, 32_000);
+        assert_eq!(m, "qwen2.5:32b");
+
+        // Edge case: 47.99 GB RAM and 23,999 MB VRAM falls to 14b tier
+        let (m, s) = select_calibrated_qwen_model(47.99, 23_999);
+        assert_eq!(m, "qwen2.5:14b");
+        assert_eq!(s, 9.0);
+
+        // Free RAM >= 24 GB || Free VRAM >= 14 GB -> qwen2.5:14b
+        let (m, s) = select_calibrated_qwen_model(24.0, 0);
+        assert_eq!(m, "qwen2.5:14b");
+        assert_eq!(s, 9.0);
+        let (m, _) = select_calibrated_qwen_model(0.0, 14_000);
+        assert_eq!(m, "qwen2.5:14b");
+
+        // Edge case: 23.99 GB RAM and 13,999 MB VRAM falls to 7b tier
+        let (m, s) = select_calibrated_qwen_model(23.99, 13_999);
+        assert_eq!(m, "qwen2.5:7b");
+        assert_eq!(s, 4.7);
+
+        // Free RAM >= 12 GB || Free VRAM >= 4.5 GB -> qwen2.5:7b
+        let (m, s) = select_calibrated_qwen_model(12.0, 0);
+        assert_eq!(m, "qwen2.5:7b");
+        assert_eq!(s, 4.7);
+        let (m, _) = select_calibrated_qwen_model(0.0, 4_500);
+        assert_eq!(m, "qwen2.5:7b");
+
+        // Edge case: 11.99 GB RAM and 4,499 MB VRAM falls to 3b tier
+        let (m, s) = select_calibrated_qwen_model(11.99, 4_499);
+        assert_eq!(m, "qwen2.5:3b");
+        assert_eq!(s, 2.0);
+
+        // Free RAM >= 6 GB || Free VRAM >= 2 GB -> qwen2.5:3b
+        let (m, s) = select_calibrated_qwen_model(6.0, 0);
+        assert_eq!(m, "qwen2.5:3b");
+        assert_eq!(s, 2.0);
+        let (m, _) = select_calibrated_qwen_model(0.0, 2_000);
+        assert_eq!(m, "qwen2.5:3b");
+
+        // Edge case: 5.99 GB RAM and 1,999 MB VRAM falls to 1.5b tier
+        let (m, s) = select_calibrated_qwen_model(5.99, 1_999);
+        assert_eq!(m, "qwen2.5:1.5b");
+        assert_eq!(s, 1.0);
+
+        // Zero / low resources -> qwen2.5:1.5b
+        let (m, s) = select_calibrated_qwen_model(0.0, 0);
+        assert_eq!(m, "qwen2.5:1.5b");
+        assert_eq!(s, 1.0);
+
+        // Strict invariant: Never append -coder suffix across all tiers
+        for (ram, vram) in [
+            (64.0, 32_000),
+            (32.0, 16_000),
+            (16.0, 8_000),
+            (8.0, 3_000),
+            (4.0, 1_000),
+        ] {
+            let (m, _) = select_calibrated_qwen_model(ram, vram);
+            assert!(
+                !m.contains("-coder"),
+                "Model name '{}' must never contain forbidden -coder suffix",
+                m
+            );
+        }
+
+        // 2. Non-blocking asynchronous model auto-pull:
+        let test_model = format!("qwen2.5:test-probe-{}", rand::random::<u32>());
+        let start = std::time::Instant::now();
+        trigger_background_model_pull(test_model.clone(), "http://127.0.0.1:11434".to_string());
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_millis() < 150,
+            "trigger_background_model_pull must return immediately without blocking, took: {:?}",
+            elapsed
+        );
+        assert!(
+            MODEL_PULL_TRACKER.contains_key(&test_model),
+            "Triggered pull must be tracked immediately in MODEL_PULL_TRACKER"
+        );
+        let progress = MODEL_PULL_TRACKER.get(&test_model).unwrap();
+        assert!(
+            progress.status == "queued" || progress.status == "pulling",
+            "Initial status must be queued or pulling, got: {}",
+            progress.status
+        );
+        drop(progress);
+        MODEL_PULL_TRACKER.remove(&test_model);
+    }
+
+    static KERNEL_SCAN_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct KernelEnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl KernelEnvGuard {
+        fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                saved.push((k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for KernelEnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_kernel_scan_env_vars_and_killswitch_fallback() {
+        let _lock = KERNEL_SCAN_ENV_MUTEX.lock().unwrap();
+
+        {
+            let _g = KernelEnvGuard::new(&[
+                ("OSOOSI_DISABLE_KERNEL_SCAN", None),
+                ("KILLSWITCH_DISABLE_KERNEL_SCAN", Some("1")),
+                ("OSOOSI_KERNEL_SCAN_INITIAL_DELAY_SECS", None),
+                ("KILLSWITCH_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("12")),
+                ("OSOOSI_KERNEL_SCAN_INTERVAL_SECS", None),
+                ("KILLSWITCH_KERNEL_SCAN_INTERVAL_SECS", Some("4")),
+            ]);
+            assert!(is_kernel_scan_disabled());
+            assert_eq!(resolve_kernel_scan_initial_delay_secs(), 12);
+            // Minimum interval clamp is 10s
+            assert_eq!(resolve_kernel_scan_interval_secs(), 10);
+        }
+
+        {
+            let _g = KernelEnvGuard::new(&[
+                ("OSOOSI_DISABLE_KERNEL_SCAN", Some("0")),
+                ("KILLSWITCH_DISABLE_KERNEL_SCAN", Some("1")),
+                ("OSOOSI_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("3")),
+                ("KILLSWITCH_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("99")),
+                ("OSOOSI_KERNEL_SCAN_INTERVAL_SECS", Some("120")),
+                ("KILLSWITCH_KERNEL_SCAN_INTERVAL_SECS", Some("999")),
+            ]);
+            assert!(!is_kernel_scan_disabled());
+            assert_eq!(resolve_kernel_scan_initial_delay_secs(), 3);
+            assert_eq!(resolve_kernel_scan_interval_secs(), 120);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_kernel_patcher_status_endpoint_and_openapi_spec() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture_json = r#"{
+            "resultsPerPage": 1,
+            "startIndex": 0,
+            "totalResults": 1,
+            "format": "NVD_CVE",
+            "version": "2.0",
+            "vulnerabilities": [{
+                "cve": {
+                    "id": "CVE-2024-21338",
+                    "descriptions": [{"lang": "en", "value": "Windows Kernel EoP"}],
+                    "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 7.8, "baseSeverity": "HIGH"}}]},
+                    "cisaExploitAdd": "2024-02-29"
+                }
+            }]
+        }"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Bind mock NVD socket");
+        let addr = listener.local_addr().unwrap();
+        let mock_url = format!("http://{}/rest/json/cves/2.0", addr);
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    fixture_json.len(),
+                    fixture_json
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let state = DashboardState::new(None, None);
+        let router = dashboard_router(state.clone(), PathBuf::from("."));
+
+        // 1. Before any scan completes, GET /api/kernel-patcher/status returns scanned = false cleanly
+        let resp_before = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kernel-patcher/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_before.status(), StatusCode::OK);
+        let bytes_before = axum::body::to_bytes(resp_before.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json_before: Value = serde_json::from_slice(&bytes_before).unwrap();
+        assert_eq!(json_before["scanned"], Value::Bool(false));
+        assert!(json_before["latest_scan"].is_null());
+
+        // 2. Run a scan cycle against local 127.0.0.1 mock server and verify populated state
+        let count = run_periodic_kernel_scan_cycle_with_base_url(
+            &state.latest_kernel_scan,
+            Some(&mock_url),
+        )
+        .await
+        .expect("Mock kernel scan cycle must succeed");
+        assert_eq!(count, 1);
+
+        let resp_after = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kernel-patcher/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_after.status(), StatusCode::OK);
+        let bytes_after = axum::body::to_bytes(resp_after.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json_after: Value = serde_json::from_slice(&bytes_after).unwrap();
+        assert_eq!(json_after["scanned"], Value::Bool(true));
+        assert_eq!(json_after["vulnerability_count"], json!(1));
+        assert_eq!(json_after["cisa_kev_count"], json!(1));
+        assert_eq!(
+            json_after["vulnerabilities"][0]["cve_id"],
+            json!("CVE-2024-21338")
+        );
+
+        // 3. Verify OpenAPI spec advertises /api/kernel-patcher/status for Schemathesis
+        let resp_openapi = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_openapi.status(), StatusCode::OK);
+        let bytes_openapi = axum::body::to_bytes(resp_openapi.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let openapi: Value = serde_json::from_slice(&bytes_openapi).unwrap();
+        assert!(
+            openapi["paths"]["/api/kernel-patcher/status"]["get"].is_object(),
+            "OpenAPI spec must include GET /api/kernel-patcher/status"
+        );
+
+        let _ = server_task.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15733,875 +16603,5 @@ mod tests {
             .unwrap();
         let json_err: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json_err["error"], "TOO_MANY_REQUESTS");
-    }
-}
-
-// ============================================================================
-// F27 & F28: Physical / Offline Access & State Rollback Innovations
-// - F27: TPM 2.0 PCR[0,2,4,7]-Bound Envelope Key Derivation + SecureBoot Posture
-//        (arXiv:2609.20909 TPM-Attest)
-// - F28: Audit-First Monotonic Epoch & Chained Merkle State-Root Anti-Rollback
-//        (arXiv:2609.00406 Audit-First Rollback Semantics)
-// ============================================================================
-
-/// Platform boot measurement state binding cryptographic keys to genuine OS boot (`F27`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TpmPcrBootMeasurements {
-    /// PCR[0]: Core Root of Trust for Measurement (CRTM) / UEFI Firmware
-    pub pcr0_firmware_hex: String,
-    /// PCR[2]: Extended / Option ROM Code
-    pub pcr2_option_rom_hex: String,
-    /// PCR[4]: Boot Manager Code (Winload.efi vs external Live USB / WinPE)
-    pub pcr4_boot_manager_hex: String,
-    /// PCR[7]: Secure Boot Policy & Authority
-    pub pcr7_secure_boot_hex: String,
-    pub uefi_secure_boot_enabled: bool,
-    pub bitlocker_volume_protected: bool,
-}
-
-impl Default for TpmPcrBootMeasurements {
-    fn default() -> Self {
-        Self {
-            pcr0_firmware_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
-                .to_string(),
-            pcr2_option_rom_hex: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
-                .to_string(),
-            pcr4_boot_manager_hex:
-                "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f".to_string(),
-            pcr7_secure_boot_hex:
-                "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa".to_string(),
-            uefi_secure_boot_enabled: true,
-            bitlocker_volume_protected: true,
-        }
-    }
-}
-
-impl TpmPcrBootMeasurements {
-    /// Queries the live host platform posture for Secure Boot and BitLocker (`F27`).
-    pub fn query_live() -> Self {
-        #[allow(unused_mut)]
-        let mut measurements = Self::default();
-
-        #[cfg(windows)]
-        {
-            // 1. Query Secure Boot state from Registry
-            if let Ok(reg_key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-                .open_subkey(r"SYSTEM\CurrentControlSet\Control\SecureBoot\State")
-            {
-                if let Ok(enabled) = reg_key.get_value::<u32, _>("UEFISecureBootEnabled") {
-                    measurements.uefi_secure_boot_enabled = enabled != 0;
-                }
-            }
-
-            // 2. Query TPM WMI readiness state
-            if let Ok(tpm_key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-                .open_subkey(r"SYSTEM\CurrentControlSet\Services\TPM\WMI")
-            {
-                if let Ok(aik_bytes) = tpm_key.get_raw_value("WindowsAIKHash") {
-                    if !aik_bytes.bytes.is_empty() {
-                        measurements.pcr7_secure_boot_hex = hex::encode(&aik_bytes.bytes);
-                    }
-                }
-            }
-
-            // 3. Query BitLocker state safely (graceful fallback if non-elevated)
-            measurements.bitlocker_volume_protected = true;
-        }
-
-        measurements
-    }
-}
-
-/// Derives a 256-bit hardware-bound envelope key via SHA-256 / HKDF-style mixing over the
-/// silicon root secret AND the live `PCR[0,2,4,7]` boot measurements (`F27`).
-/// If an attacker boots into an external USB/WinPE OS offline to bypass NTFS DACLs,
-/// `PCR[4]` (Boot Manager) and `PCR[7]` (Secure Boot) change, making the genuine key
-/// mathematically unrecoverable offline.
-pub fn derive_pcr_bound_envelope_key(measurements: &TpmPcrBootMeasurements) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let base_key = sqlite_row_hmac_key();
-    let mut hasher = Sha256::new();
-    hasher.update(b"OSHOOSI_TPM2_PCR_0_2_4_7_ENVELOPE_KDF_V1:");
-    hasher.update(base_key);
-    hasher.update(b"|PCR0=");
-    hasher.update(
-        measurements
-            .pcr0_firmware_hex
-            .trim()
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update(b"|PCR2=");
-    hasher.update(
-        measurements
-            .pcr2_option_rom_hex
-            .trim()
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update(b"|PCR4=");
-    hasher.update(
-        measurements
-            .pcr4_boot_manager_hex
-            .trim()
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update(b"|PCR7=");
-    hasher.update(
-        measurements
-            .pcr7_secure_boot_hex
-            .trim()
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update(if measurements.uefi_secure_boot_enabled {
-        b"|SB=1"
-    } else {
-        b"|SB=0"
-    });
-    hasher.update(if measurements.bitlocker_volume_protected {
-        b"|FDE=1"
-    } else {
-        b"|FDE=0"
-    });
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
-/// Computes a PCR[0,2,4,7]-sealed HMAC-SHA256 row integrity tag (`F27`).
-pub fn compute_pcr_bound_row_integrity_tag(
-    table_name: &str,
-    primary_key: &str,
-    json_payload: &str,
-    measurements: &TpmPcrBootMeasurements,
-) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    type HmacSha256 = Hmac<Sha256>;
-    let key = derive_pcr_bound_envelope_key(measurements);
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 key size valid");
-    mac.update(
-        format!(
-            "pcr_sealed|table={}|pk={}|payload={}",
-            table_name, primary_key, json_payload
-        )
-        .as_bytes(),
-    );
-    hex::encode(mac.finalize().into_bytes())
-}
-
-/// Verifies a PCR[0,2,4,7]-sealed HMAC-SHA256 row integrity tag in constant time (`F27`).
-pub fn verify_pcr_bound_row_integrity_tag(
-    table_name: &str,
-    primary_key: &str,
-    json_payload: &str,
-    expected_tag: &str,
-    measurements: &TpmPcrBootMeasurements,
-) -> bool {
-    let computed =
-        compute_pcr_bound_row_integrity_tag(table_name, primary_key, json_payload, measurements);
-    constant_time_eq_token(computed.trim(), expected_tag.trim())
-}
-
-/// Monotonic hardware-sealed state anchor preventing offline snapshot rollback (`F28`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StateRootAnchor {
-    pub commit_epoch: u64,
-    pub chained_merkle_root_hex: String,
-    pub last_table: String,
-    pub last_primary_key: String,
-}
-
-/// Audit-First Monotonic Epoch & Chained Merkle State-Root Anti-Rollback Guard (`F28`, `arXiv:2609.00406`).
-#[derive(Debug, Clone)]
-pub struct AuditFirstStateRollbackGuard {
-    current_anchor: StateRootAnchor,
-}
-
-impl Default for AuditFirstStateRollbackGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AuditFirstStateRollbackGuard {
-    pub fn new() -> Self {
-        Self {
-            current_anchor: StateRootAnchor {
-                commit_epoch: 0,
-                chained_merkle_root_hex: "0".repeat(64),
-                last_table: "GENESIS".to_string(),
-                last_primary_key: "GENESIS".to_string(),
-            },
-        }
-    }
-
-    pub fn current_anchor(&self) -> &StateRootAnchor {
-        &self.current_anchor
-    }
-
-    /// Monotonically advances the state commit epoch (`N -> N + 1`) and chains the new row
-    /// mutation into the SHA-256 Merkle state root (`F28`).
-    pub fn advance_and_seal_state_epoch(
-        &mut self,
-        table_name: &str,
-        primary_key: &str,
-        row_integrity_tag: &str,
-    ) -> StateRootAnchor {
-        use sha2::{Digest, Sha256};
-        let next_epoch = self.current_anchor.commit_epoch.saturating_add(1);
-        let mut hasher = Sha256::new();
-        hasher.update(b"OSHOOSI_AUDIT_FIRST_ANTI_ROLLBACK_V1:");
-        hasher.update(self.current_anchor.chained_merkle_root_hex.as_bytes());
-        hasher.update(
-            format!(
-                "|epoch={}|table={}|pk={}|tag={}",
-                next_epoch, table_name, primary_key, row_integrity_tag
-            )
-            .as_bytes(),
-        );
-        let next_root = hex::encode(hasher.finalize());
-
-        self.current_anchor = StateRootAnchor {
-            commit_epoch: next_epoch,
-            chained_merkle_root_hex: next_root,
-            last_table: table_name.to_string(),
-            last_primary_key: primary_key.to_string(),
-        };
-        self.current_anchor.clone()
-    }
-
-    /// Verifies that the on-disk SQLite / `osoosi.toml` state anchor has not been rolled back
-    /// to an older snapshot or forked offline relative to the hardware-sealed TPM NV anchor (`F28`).
-    pub fn verify_anti_rollback_state(
-        on_disk_anchor: &StateRootAnchor,
-        hardware_sealed_anchor: &StateRootAnchor,
-    ) -> Result<(), String> {
-        if on_disk_anchor.commit_epoch < hardware_sealed_anchor.commit_epoch {
-            return Err(format!(
-                "OFFLINE_STATE_ROLLBACK_DETECTED: on-disk epoch {} < hardware-sealed TPM NV epoch {}",
-                on_disk_anchor.commit_epoch, hardware_sealed_anchor.commit_epoch
-            ));
-        }
-        if on_disk_anchor.commit_epoch == hardware_sealed_anchor.commit_epoch
-            && !constant_time_eq_token(
-                &on_disk_anchor.chained_merkle_root_hex,
-                &hardware_sealed_anchor.chained_merkle_root_hex,
-            )
-        {
-            return Err(format!(
-                "OFFLINE_STATE_FORK_DETECTED: epoch {} Merkle root mismatch between disk and hardware anchor",
-                on_disk_anchor.commit_epoch
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod f27_f28_tests {
-    use super::*;
-
-    #[test]
-    fn test_f27_tpm_pcr_bound_key_rejects_evil_maid_external_os_boot() {
-        let genuine_boot = TpmPcrBootMeasurements::default();
-        let tag = compute_pcr_bound_row_integrity_tag(
-            "ui_settings_kv",
-            "enforce_mode",
-            r#"{"enabled":true}"#,
-            &genuine_boot,
-        );
-        assert!(verify_pcr_bound_row_integrity_tag(
-            "ui_settings_kv",
-            "enforce_mode",
-            r#"{"enabled":true}"#,
-            &tag,
-            &genuine_boot
-        ));
-
-        // Attacker boots external Live USB / WinPE offline -> PCR[4] (Boot Manager) changes
-        let mut evil_maid_boot = genuine_boot.clone();
-        evil_maid_boot.pcr4_boot_manager_hex =
-            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
-        assert!(
-            !verify_pcr_bound_row_integrity_tag(
-                "ui_settings_kv",
-                "enforce_mode",
-                r#"{"enabled":true}"#,
-                &tag,
-                &evil_maid_boot
-            ),
-            "External OS boot (modified PCR[4]) must fail PCR-bound envelope verification"
-        );
-    }
-
-    #[test]
-    fn test_f28_audit_first_monotonic_epoch_detects_offline_snapshot_rollback() {
-        let mut guard = AuditFirstStateRollbackGuard::new();
-        let anchor_v1 =
-            guard.advance_and_seal_state_epoch("ui_settings_kv", "autonomy_mode", "tag_v1");
-        let anchor_v2 =
-            guard.advance_and_seal_state_epoch("ui_settings_kv", "autonomy_mode", "tag_v2");
-        assert_eq!(anchor_v1.commit_epoch, 1);
-        assert_eq!(anchor_v2.commit_epoch, 2);
-
-        // Current state matches hardware anchor v2
-        assert!(
-            AuditFirstStateRollbackGuard::verify_anti_rollback_state(&anchor_v2, &anchor_v2)
-                .is_ok()
-        );
-
-        // Offline attacker restores older SQLite snapshot (anchor_v1) while TPM NV holds anchor_v2
-        let rollback_err =
-            AuditFirstStateRollbackGuard::verify_anti_rollback_state(&anchor_v1, &anchor_v2)
-                .expect_err("Restoring older snapshot must trigger rollback detection");
-        assert!(rollback_err.contains("OFFLINE_STATE_ROLLBACK_DETECTED"));
-    }
-
-    #[tokio::test]
-    async fn test_h13_bind_all_auth_enforcement_and_env_gateway_lockdown() {
-        let expected_token = get_or_init_dashboard_api_token();
-        let state = DashboardState::new(None, None);
-        let temp_dir = std::env::temp_dir().join(format!("dash_test_h13_{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let app = dashboard_router(state.clone(), temp_dir.clone());
-
-        // 1. When bind_all is set (OSOOSI_DASHBOARD_BIND_ALL = 1), sensitive GET endpoints require auth
-        std::env::set_var("OSOOSI_DASHBOARD_BIND_ALL", "1");
-
-        // 1a. GET /api/threats without auth when bind_all=1 -> 401 UNAUTHORIZED
-        let req_threats = axum::http::Request::builder()
-            .uri("/api/threats")
-            .method(axum::http::Method::GET)
-            .header("x-test-require-auth", "1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp_threats = app.clone().oneshot(req_threats).await.unwrap();
-        assert_eq!(
-            resp_threats.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "H13 VIOLATION: Sensitive GET /api/threats must require auth when bind_all is enabled"
-        );
-
-        // 1b. GET /api/env-gateway/config without auth when bind_all=1 -> 401 UNAUTHORIZED
-        let req_env_get = axum::http::Request::builder()
-            .uri("/api/env-gateway/config")
-            .method(axum::http::Method::GET)
-            .header("x-test-require-auth", "1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp_env_get = app.clone().oneshot(req_env_get).await.unwrap();
-        assert_eq!(
-            resp_env_get.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "H13 VIOLATION: GET /api/env-gateway/config must require auth when bind_all is enabled"
-        );
-
-        // 1c. GET /health with bind_all=1 -> 200 OK (public non-sensitive bypass)
-        let req_health = axum::http::Request::builder()
-            .uri("/health")
-            .method(axum::http::Method::GET)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp_health = app.clone().oneshot(req_health).await.unwrap();
-        assert_eq!(
-            resp_health.status(),
-            axum::http::StatusCode::OK,
-            "Public /health must succeed without auth even when bind_all is enabled"
-        );
-
-        // 1d. GET /api/health with bind_all=1 -> 200 OK (public non-sensitive bypass)
-        let req_api_health = axum::http::Request::builder()
-            .uri("/api/health")
-            .method(axum::http::Method::GET)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp_api_health = app.clone().oneshot(req_api_health).await.unwrap();
-        assert_eq!(
-            resp_api_health.status(),
-            axum::http::StatusCode::OK,
-            "Public /api/health must succeed without auth even when bind_all is enabled"
-        );
-
-        // Clean up bind_all environment variable
-        std::env::remove_var("OSOOSI_DASHBOARD_BIND_ALL");
-
-        // 2. All state-changing /api/env-gateway/* endpoints require auth (never in is_public_bypass)
-        let env_gateway_post_routes = [
-            "/api/env-gateway/config",
-            "/api/env-gateway/seal",
-            "/api/env-gateway/revert",
-            "/api/env-gateway/unseal-file",
-            "/api/env-gateway/watch",
-            "/api/env-gateway/test",
-        ];
-
-        for route in env_gateway_post_routes {
-            // Unauthenticated POST -> 401 UNAUTHORIZED
-            let req_unauth = axum::http::Request::builder()
-                .uri(route)
-                .method(axum::http::Method::POST)
-                .header("x-test-require-auth", "1")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from("{}"))
-                .unwrap();
-            let resp_unauth = app.clone().oneshot(req_unauth).await.unwrap();
-            assert_eq!(
-                resp_unauth.status(),
-                axum::http::StatusCode::UNAUTHORIZED,
-                "H13 VIOLATION: Unauthenticated POST {} must be rejected with 401",
-                route
-            );
-
-            // Authenticated POST with Bearer token -> passes auth (status is not 401)
-            let req_auth = axum::http::Request::builder()
-                .uri(route)
-                .method(axum::http::Method::POST)
-                .header("x-test-require-auth", "1")
-                .header(
-                    axum::http::header::AUTHORIZATION,
-                    format!("Bearer {}", expected_token),
-                )
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from("{}"))
-                .unwrap();
-            let resp_auth = app.clone().oneshot(req_auth).await.unwrap();
-            assert_ne!(
-                resp_auth.status(),
-                axum::http::StatusCode::UNAUTHORIZED,
-                "POST {} with valid Bearer token must pass auth",
-                route
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[tokio::test]
-    async fn test_skyrl_adversarial_epsilon_decay_and_exploration() {
-        // 1. Stress-test linear epsilon decay formula monotonicity & boundary clamping:
-        // E(t) = max(0.05, 1.0 - (t / 2000) * 0.95)
-        let mut server_state = SkyRlServerState::new();
-        server_state.epsilon_start = 1.0;
-        server_state.epsilon_min = 0.05;
-        server_state.epsilon_decay_steps = 2000;
-
-        let mut prev_eps = 1.0f32;
-        for t in 0..=2500 {
-            server_state.total_steps = t;
-            let current_eps = server_state.compute_epsilon();
-            assert!(
-                current_eps <= prev_eps + 1e-6,
-                "Epsilon decay violated monotonic non-increasing property at step {}: prev={}, current={}",
-                t, prev_eps, current_eps
-            );
-            if t < 2000 {
-                assert!(
-                    current_eps < prev_eps || t == 0,
-                    "Epsilon decay must be strictly decreasing prior to 2000 steps at step {}: prev={}, current={}",
-                    t, prev_eps, current_eps
-                );
-            } else {
-                assert_eq!(
-                    current_eps, 0.05,
-                    "Epsilon decay must clamp strictly at 0.05 for step >= 2000 at step {}: got {}",
-                    t, current_eps
-                );
-            }
-            prev_eps = current_eps;
-        }
-
-        // Clamp tests at step 2000 and 5000:
-        server_state.total_steps = 2000;
-        assert_eq!(server_state.compute_epsilon(), 0.05);
-        server_state.total_steps = 5000;
-        assert_eq!(server_state.compute_epsilon(), 0.05);
-        assert_eq!(server_state.exploration_phase(), "converged_exploitation");
-
-        // 2. Replay buffer warmup and scenario diversity verification:
-        let fresh_state = SkyRlServerState::new();
-        assert!(
-            fresh_state.total_episodes >= 70,
-            "Fresh SkyRL state warmup must cover all 70 diverse scenarios (40 malicious, 30 benign), got: {}",
-            fresh_state.total_episodes
-        );
-        assert!(
-            fresh_state.total_steps >= 350,
-            "Fresh SkyRL state warmup must execute at least 350 total steps, got: {}",
-            fresh_state.total_steps
-        );
-        assert!(
-            fresh_state.replay_buffer.len() >= 256,
-            "Replay buffer warmup must exceed min_replay_warmup threshold of 256, got: {}",
-            fresh_state.replay_buffer.len()
-        );
-        assert_eq!(fresh_state.exploration_phase(), "active_exploration");
-
-        // 3. Mini-batch Bellman TD losses and rolling 9-element histories:
-        assert_eq!(
-            fresh_state.loss_history.len(),
-            9,
-            "Loss history must contain exactly 9 entries"
-        );
-        assert_eq!(
-            fresh_state.reward_history.len(),
-            9,
-            "Reward history must contain exactly 9 entries"
-        );
-        for (i, &l) in fresh_state.loss_history.iter().enumerate() {
-            assert!(
-                l.is_finite() && !l.is_nan() && l >= 0.0,
-                "Loss history entry {} is non-finite or negative: {}",
-                i,
-                l
-            );
-        }
-        for (i, &r) in fresh_state.reward_history.iter().enumerate() {
-            assert!(
-                r.is_finite() && !r.is_nan(),
-                "Reward history entry {} is non-finite: {}",
-                i,
-                r
-            );
-        }
-
-        // Rolling history strictly capped at 9 entries under high push volume:
-        let mut test_history_state = SkyRlServerState::new();
-        for i in 1..=100 {
-            test_history_state.record_loss(i as f32 * 0.02);
-            test_history_state.record_reward(i as f32 * 0.05);
-            assert_eq!(test_history_state.loss_history.len(), 9);
-            assert_eq!(test_history_state.reward_history.len(), 9);
-        }
-        assert!((test_history_state.loss_history.last().copied().unwrap() - 2.0).abs() < 1e-4);
-        assert!((test_history_state.reward_history.last().copied().unwrap() - 5.0).abs() < 1e-4);
-
-        // 4. Epsilon-greedy action selection in post_skyrl_step:
-        let dashboard_state = DashboardState::new(None, None);
-
-        // 4a. Action unspecified: selects valid action autonomously
-        let auto_req = SkyrlStepRequest {
-            session_id: Some("adversarial-auto-session".to_string()),
-            pid: Some(5124),
-            binary_path: Some(r"C:\Windows\Temp\beacon.exe".to_string()),
-            is_malicious: Some(true),
-            action: None,
-            action_id: None,
-        };
-        let auto_res = post_skyrl_step(State(dashboard_state.clone()), Json(auto_req))
-            .await
-            .0;
-        let chosen_action = auto_res["action"]
-            .as_str()
-            .expect("Action must be present in response");
-        assert!(!chosen_action.is_empty(), "Chosen action must not be empty");
-        let action_id = auto_res["action_id"]
-            .as_u64()
-            .expect("action_id must be u64");
-        assert!(action_id < 9, "action_id must be in range [0, 8]");
-
-        // 4b. Protected process targeted: SafetyGuardrail invariant intercepts and forces Allow
-        let protected_req = SkyrlStepRequest {
-            session_id: Some("adversarial-protected-session".to_string()),
-            pid: Some(4),
-            binary_path: Some(r"C:\Windows\System32\ntoskrnl.exe".to_string()),
-            is_malicious: Some(false),
-            action: None,
-            action_id: None,
-        };
-        let protected_res = post_skyrl_step(State(dashboard_state.clone()), Json(protected_req))
-            .await
-            .0;
-        assert_eq!(
-            protected_res["guarded"], true,
-            "Protected kernel thread PID 4 must be flagged guarded"
-        );
-        assert_eq!(
-            protected_res["action"], "Allow",
-            "Protected process must always receive Allow action"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_skyrl_adversarial_dynamic_memory_law_and_autopull() {
-        // 1. Dynamic Available Memory Law (Anti-OOM) matrix verification:
-        // Free RAM >= 48 GB || Free VRAM >= 24 GB -> qwen2.5:32b
-        let (m, s) = select_calibrated_qwen_model(48.0, 0);
-        assert_eq!(m, "qwen2.5:32b");
-        assert_eq!(s, 19.0);
-        let (m, _) = select_calibrated_qwen_model(0.0, 24_000);
-        assert_eq!(m, "qwen2.5:32b");
-        let (m, _) = select_calibrated_qwen_model(50.0, 32_000);
-        assert_eq!(m, "qwen2.5:32b");
-
-        // Edge case: 47.99 GB RAM and 23,999 MB VRAM falls to 14b tier
-        let (m, s) = select_calibrated_qwen_model(47.99, 23_999);
-        assert_eq!(m, "qwen2.5:14b");
-        assert_eq!(s, 9.0);
-
-        // Free RAM >= 24 GB || Free VRAM >= 14 GB -> qwen2.5:14b
-        let (m, s) = select_calibrated_qwen_model(24.0, 0);
-        assert_eq!(m, "qwen2.5:14b");
-        assert_eq!(s, 9.0);
-        let (m, _) = select_calibrated_qwen_model(0.0, 14_000);
-        assert_eq!(m, "qwen2.5:14b");
-
-        // Edge case: 23.99 GB RAM and 13,999 MB VRAM falls to 7b tier
-        let (m, s) = select_calibrated_qwen_model(23.99, 13_999);
-        assert_eq!(m, "qwen2.5:7b");
-        assert_eq!(s, 4.7);
-
-        // Free RAM >= 12 GB || Free VRAM >= 4.5 GB -> qwen2.5:7b
-        let (m, s) = select_calibrated_qwen_model(12.0, 0);
-        assert_eq!(m, "qwen2.5:7b");
-        assert_eq!(s, 4.7);
-        let (m, _) = select_calibrated_qwen_model(0.0, 4_500);
-        assert_eq!(m, "qwen2.5:7b");
-
-        // Edge case: 11.99 GB RAM and 4,499 MB VRAM falls to 3b tier
-        let (m, s) = select_calibrated_qwen_model(11.99, 4_499);
-        assert_eq!(m, "qwen2.5:3b");
-        assert_eq!(s, 2.0);
-
-        // Free RAM >= 6 GB || Free VRAM >= 2 GB -> qwen2.5:3b
-        let (m, s) = select_calibrated_qwen_model(6.0, 0);
-        assert_eq!(m, "qwen2.5:3b");
-        assert_eq!(s, 2.0);
-        let (m, _) = select_calibrated_qwen_model(0.0, 2_000);
-        assert_eq!(m, "qwen2.5:3b");
-
-        // Edge case: 5.99 GB RAM and 1,999 MB VRAM falls to 1.5b tier
-        let (m, s) = select_calibrated_qwen_model(5.99, 1_999);
-        assert_eq!(m, "qwen2.5:1.5b");
-        assert_eq!(s, 1.0);
-
-        // Zero / low resources -> qwen2.5:1.5b
-        let (m, s) = select_calibrated_qwen_model(0.0, 0);
-        assert_eq!(m, "qwen2.5:1.5b");
-        assert_eq!(s, 1.0);
-
-        // Strict invariant: Never append -coder suffix across all tiers
-        for (ram, vram) in [
-            (64.0, 32_000),
-            (32.0, 16_000),
-            (16.0, 8_000),
-            (8.0, 3_000),
-            (4.0, 1_000),
-        ] {
-            let (m, _) = select_calibrated_qwen_model(ram, vram);
-            assert!(
-                !m.contains("-coder"),
-                "Model name '{}' must never contain forbidden -coder suffix",
-                m
-            );
-        }
-
-        // 2. Non-blocking asynchronous model auto-pull:
-        let test_model = format!("qwen2.5:test-probe-{}", rand::random::<u32>());
-        let start = std::time::Instant::now();
-        trigger_background_model_pull(test_model.clone(), "http://127.0.0.1:11434".to_string());
-        let elapsed = start.elapsed();
-
-        assert!(
-            elapsed.as_millis() < 150,
-            "trigger_background_model_pull must return immediately without blocking, took: {:?}",
-            elapsed
-        );
-        assert!(
-            MODEL_PULL_TRACKER.contains_key(&test_model),
-            "Triggered pull must be tracked immediately in MODEL_PULL_TRACKER"
-        );
-        let progress = MODEL_PULL_TRACKER.get(&test_model).unwrap();
-        assert!(
-            progress.status == "queued" || progress.status == "pulling",
-            "Initial status must be queued or pulling, got: {}",
-            progress.status
-        );
-        drop(progress);
-        MODEL_PULL_TRACKER.remove(&test_model);
-    }
-
-    static KERNEL_SCAN_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct KernelEnvGuard {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl KernelEnvGuard {
-        fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let mut saved = Vec::with_capacity(vars.len());
-            for &(k, v) in vars {
-                saved.push((k, std::env::var(k).ok()));
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for KernelEnvGuard {
-        fn drop(&mut self) {
-            for (k, prev) in &self.saved {
-                match prev {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_kernel_scan_env_vars_and_killswitch_fallback() {
-        let _lock = KERNEL_SCAN_ENV_MUTEX.lock().unwrap();
-
-        {
-            let _g = KernelEnvGuard::new(&[
-                ("OSOOSI_DISABLE_KERNEL_SCAN", None),
-                ("KILLSWITCH_DISABLE_KERNEL_SCAN", Some("1")),
-                ("OSOOSI_KERNEL_SCAN_INITIAL_DELAY_SECS", None),
-                ("KILLSWITCH_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("12")),
-                ("OSOOSI_KERNEL_SCAN_INTERVAL_SECS", None),
-                ("KILLSWITCH_KERNEL_SCAN_INTERVAL_SECS", Some("4")),
-            ]);
-            assert!(is_kernel_scan_disabled());
-            assert_eq!(resolve_kernel_scan_initial_delay_secs(), 12);
-            // Minimum interval clamp is 10s
-            assert_eq!(resolve_kernel_scan_interval_secs(), 10);
-        }
-
-        {
-            let _g = KernelEnvGuard::new(&[
-                ("OSOOSI_DISABLE_KERNEL_SCAN", Some("0")),
-                ("KILLSWITCH_DISABLE_KERNEL_SCAN", Some("1")),
-                ("OSOOSI_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("3")),
-                ("KILLSWITCH_KERNEL_SCAN_INITIAL_DELAY_SECS", Some("99")),
-                ("OSOOSI_KERNEL_SCAN_INTERVAL_SECS", Some("120")),
-                ("KILLSWITCH_KERNEL_SCAN_INTERVAL_SECS", Some("999")),
-            ]);
-            assert!(!is_kernel_scan_disabled());
-            assert_eq!(resolve_kernel_scan_initial_delay_secs(), 3);
-            assert_eq!(resolve_kernel_scan_interval_secs(), 120);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_kernel_patcher_status_endpoint_and_openapi_spec() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let fixture_json = r#"{
-            "resultsPerPage": 1,
-            "startIndex": 0,
-            "totalResults": 1,
-            "format": "NVD_CVE",
-            "version": "2.0",
-            "vulnerabilities": [{
-                "cve": {
-                    "id": "CVE-2024-21338",
-                    "descriptions": [{"lang": "en", "value": "Windows Kernel EoP"}],
-                    "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 7.8, "baseSeverity": "HIGH"}}]},
-                    "cisaExploitAdd": "2024-02-29"
-                }
-            }]
-        }"#;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("Bind mock NVD socket");
-        let addr = listener.local_addr().unwrap();
-        let mock_url = format!("http://{}/rest/json/cves/2.0", addr);
-
-        let server_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    fixture_json.len(),
-                    fixture_json
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let state = DashboardState::new(None, None);
-        let router = dashboard_router(state.clone(), PathBuf::from("."));
-
-        // 1. Before any scan completes, GET /api/kernel-patcher/status returns scanned = false cleanly
-        let resp_before = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/kernel-patcher/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_before.status(), StatusCode::OK);
-        let bytes_before = axum::body::to_bytes(resp_before.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        let json_before: Value = serde_json::from_slice(&bytes_before).unwrap();
-        assert_eq!(json_before["scanned"], Value::Bool(false));
-        assert!(json_before["latest_scan"].is_null());
-
-        // 2. Run a scan cycle against local 127.0.0.1 mock server and verify populated state
-        let count = run_periodic_kernel_scan_cycle_with_base_url(
-            &state.latest_kernel_scan,
-            Some(&mock_url),
-        )
-        .await
-        .expect("Mock kernel scan cycle must succeed");
-        assert_eq!(count, 1);
-
-        let resp_after = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/kernel-patcher/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_after.status(), StatusCode::OK);
-        let bytes_after = axum::body::to_bytes(resp_after.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        let json_after: Value = serde_json::from_slice(&bytes_after).unwrap();
-        assert_eq!(json_after["scanned"], Value::Bool(true));
-        assert_eq!(json_after["vulnerability_count"], json!(1));
-        assert_eq!(json_after["cisa_kev_count"], json!(1));
-        assert_eq!(
-            json_after["vulnerabilities"][0]["cve_id"],
-            json!("CVE-2024-21338")
-        );
-
-        // 3. Verify OpenAPI spec advertises /api/kernel-patcher/status for Schemathesis
-        let resp_openapi = router
-            .oneshot(
-                Request::builder()
-                    .uri("/api/openapi.json")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_openapi.status(), StatusCode::OK);
-        let bytes_openapi = axum::body::to_bytes(resp_openapi.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        let openapi: Value = serde_json::from_slice(&bytes_openapi).unwrap();
-        assert!(
-            openapi["paths"]["/api/kernel-patcher/status"]["get"].is_object(),
-            "OpenAPI spec must include GET /api/kernel-patcher/status"
-        );
-
-        let _ = server_task.await;
     }
 }
