@@ -1,0 +1,98 @@
+name: Python ArXiv-to-Code & OshoosiClaw Bridge CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'scripts/arxiv_*'
+      - '.github/workflows/python-arxiv-to-code.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'scripts/arxiv_*'
+      - '.github/workflows/python-arxiv-to-code.yml'
+  workflow_dispatch:
+
+permissions: read-all
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+  ARXIV_TO_CODE_OFFLINE: '1'
+  LOCAL_OLLAMA_ENDPOINT: 'http://127.0.0.1:1'
+
+jobs:
+  python-arxiv-to-code:
+    name: ArXiv-to-Code Lint, Self-Test, Lean 4 & Pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Lean 4 via elan (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
+          TOOLCHAIN="$(tr -d '\r\n' < python/formal/lean4/lean-toolchain)"
+          sh "${RUNNER_TEMP}/elan-init.sh" -y --no-modify-path --default-toolchain "${TOOLCHAIN}"
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Lean 4 via elan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $elanZip = Join-Path $env:RUNNER_TEMP "elan-x86_64-pc-windows-msvc.zip"
+          $elanDir = Join-Path $env:RUNNER_TEMP "elan-init"
+          Invoke-WebRequest -Uri "https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-pc-windows-msvc.zip" -OutFile $elanZip
+          Expand-Archive -Path $elanZip -DestinationPath $elanDir -Force
+          $elanExe = Get-ChildItem -Path $elanDir -Filter "elan-init.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $toolchain = (Get-Content -Path "python/formal/lean4/lean-toolchain" -Raw).Trim()
+          & $elanExe -y --no-modify-path --default-toolchain $toolchain
+          (Join-Path $env:USERPROFILE ".elan\bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Python arxiv-to-code[full]
+        run: python -m pip install --no-cache-dir -e "./python[full]"
+
+      - name: Kernel-check Python ArXiv-to-Code Lean 4 Lake proofs
+        working-directory: python/formal/lean4
+        run: lake build
+
+      - name: Verify Lean 4 theorem dependency axioms (zero sorry / unauthorized axioms)
+        working-directory: python
+        run: python scripts/check_lean_axioms.py --project-dir formal/lean4 --lib NextGenRLInvariants --modules NextGenRLInvariants
+
+      - name: Run Ruff lint
+        run: python -m ruff check --config python/pyproject.toml python/src python/tests python/scripts python/eval_suites scripts/arxiv_to_code_bridge.py
+
+      - name: Run Mypy type-check
+        run: python -m mypy --ignore-missing-imports --python-version 3.12 --explicit-package-bases python/src/arxiv_to_code
+
+      - name: Run ArXiv-to-Code 10-step self-test
+        run: python python/arixv_to_code.py --test
+
+      - name: Run full ArXiv-to-Code and OshoosiClaw Bridge pytest suite
+        run: python python/arixv_to_code.py --pytest
+
+      - name: Run Pure-Rust Multi-Prover Verification Engine Tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --manifest-path python/rust/arxiv-verifier-engine/Cargo.toml
+          cargo build --release --manifest-path python/rust/arxiv-verifier-engine/Cargo.toml

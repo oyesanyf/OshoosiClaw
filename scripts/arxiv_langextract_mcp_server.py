@@ -55,6 +55,7 @@ from arxiv_langextract_feed import (
     search_breakout_papers,
 )
 import arxiv_paper2code_generator
+import arxiv_to_code_bridge
 
 
 def synthesize_production_rust_and_cedar(paper: dict, extractions: list) -> dict:
@@ -109,6 +110,7 @@ async def langextract_status() -> str:
         ],
         "codebase_implemented_papers": CODEBASE_IMPLEMENTED_PAPERS,
         "supported_target_systems": ["all", "oshoosiclaw", "killswitch", "octopus"],
+        "arxiv_to_code_bridge": arxiv_to_code_bridge.get_oshoosi_arxiv_to_code_status(),
     }, indent=2)
 
 
@@ -438,7 +440,139 @@ async def audit_defense_coverage(
         return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
 
 
+# =============================================================================
+# Tool 8: run_oshoosi_autoresearch_pipeline
+# =============================================================================
+
+@server.tool()
+async def run_oshoosi_autoresearch_pipeline(
+    topic: str = "LLM agent sandbox escape breakout",
+    arxiv_id: str = "",
+    repo_url: str = "",
+    max_iterations: int = 2,
+    budget_seconds: float = 45.0,
+    evolve_mode: str = "hybrid",
+    evolve_generations: int = 1,
+    enable_dream_rsi: bool = True,
+    enable_nextgen_rl: bool = True,
+    enable_rlvr_dapo: bool = True,
+    run_provers: bool = False,
+    use_llm: bool = False,
+) -> str:
+    """
+    Run the fixed-budget topic autoresearch pipeline wired to ShinkaEvolve, OpenEvolve,
+    Dream-RSI + NextGen RL + RLVR-DAPO, Lean 4 / Lake formal verification (with WDAC
+    fallback), and OshoosiClaw Rust & Cedar defense synthesis.
+    """
+    try:
+        res = arxiv_to_code_bridge.run_oshoosi_topic_autoresearch(
+            topic=topic,
+            arxiv_id=arxiv_id.strip() or None,
+            repo_url=repo_url.strip() or None,
+            max_iterations=max_iterations,
+            budget_seconds=budget_seconds,
+            evolve_mode=evolve_mode,
+            evolve_generations=evolve_generations,
+            enable_dream_rsi=enable_dream_rsi,
+            enable_nextgen_rl=enable_nextgen_rl,
+            enable_rlvr_dapo=enable_rlvr_dapo,
+            run_provers=run_provers,
+            use_llm=use_llm,
+        )
+        return json.dumps(res, indent=2, default=str)
+    except Exception as exc:
+        return json.dumps({"error": str(exc), "topic": topic}, indent=2)
+
+
+# =============================================================================
+# Tool 9: discover_and_convert_github_repo
+# =============================================================================
+
+@server.tool()
+async def discover_and_convert_github_repo(
+    query: str = "LLM agent sandbox escape breakout",
+    repo_url: str = "",
+    max_results: int = 5,
+    evolve: bool = False,
+    evolve_mode: str = "hybrid",
+    generations: int = 2,
+    num_islands: int = 2,
+    evolve_count: int = 1,
+    use_ollama_llm: bool = False,
+    verify_formal_gate: bool = False,
+    run_formal_provers: bool = False,
+) -> str:
+    """
+    Concurrently discover arXiv papers and GitHub repositories for a topic, or convert
+    a specified public GitHub repository into verified Python (# EVOLVE-BLOCK) and
+    OshoosiClaw Rust + Cedar defense policies with strict SSRF guards.
+    """
+    try:
+        if repo_url.strip():
+            res = arxiv_to_code_bridge.convert_github_repo_for_oshoosi(
+                repo_url=repo_url,
+                topic=query,
+                evolve=evolve,
+                evolve_mode=evolve_mode,
+                generations=generations,
+                num_islands=num_islands,
+                evolve_count=evolve_count,
+                use_ollama_llm=use_ollama_llm,
+                verify_formal_gate=verify_formal_gate,
+                run_formal_provers=run_formal_provers,
+            )
+        else:
+            res = arxiv_to_code_bridge.discover_papers_and_github_repos(
+                query=query,
+                max_papers=max_results,
+                max_repos=max_results,
+            )
+        return json.dumps(res, indent=2, default=str)
+    except Exception as exc:
+        return json.dumps({"error": str(exc), "query": query, "repo_url": repo_url}, indent=2)
+
+
+# =============================================================================
+# Tool 10: evolve_and_verify_defense_code
+# =============================================================================
+
+@server.tool()
+async def evolve_and_verify_defense_code(
+    arxiv_id: str = "2608.15888",
+    evolve_mode: str = "hybrid",
+    generations: int = 2,
+    num_islands: int = 2,
+    evolve_count: int = 1,
+    use_ollama_llm: bool = False,
+    run_rl: bool = True,
+    rl_cycles: int = 1,
+    verify_formal: bool = False,
+    formal_backends: Optional[List[str]] = None,
+) -> str:
+    """
+    Synthesize, evolve (ShinkaEvolve + OpenEvolve), RL-optimize (Dream-RSI + NextGen RL +
+    RLVR-DAPO), formally verify (Lean 4 / Lake / multi-prover), and emit Rust + Cedar
+    defense policies for an arXiv paper.
+    """
+    try:
+        res = arxiv_to_code_bridge.evolve_and_verify_oshoosi_defense(
+            arxiv_id=arxiv_id,
+            evolve_mode=evolve_mode,
+            generations=generations,
+            num_islands=num_islands,
+            evolve_count=evolve_count,
+            use_ollama_llm=use_ollama_llm,
+            run_rl=run_rl,
+            rl_cycles=rl_cycles,
+            verify_formal=verify_formal,
+            formal_backends=formal_backends,
+        )
+        return json.dumps(res, indent=2, default=str)
+    except Exception as exc:
+        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
+
+
 if __name__ == "__main__":
-    sys.stderr.write("Starting arXiv + Google LangExtract + Paper2Code MCP Server on stdio (7 Tools Registered)...\n")
+    sys.stderr.write("Starting arXiv + Google LangExtract + Paper2Code + ArXiv-to-Code MCP Server on stdio (10 Tools Registered)...\n")
     sys.stderr.flush()
     server.run(transport="stdio")

@@ -2441,8 +2441,64 @@ def main():
     parser.add_argument("--list-pending", action="store_true", help="List all pending arXiv research rules awaiting operator approval")
     parser.add_argument("--approve", type=str, default=None, help="Approve a pending arXiv research rule by ID or 'all'")
     parser.add_argument("--reject", type=str, default=None, help="Reject a pending arXiv research rule by ID")
+    parser.add_argument("--autoresearch", action="store_true", help="Run fixed-budget topic autoresearch pipeline via embedded arxiv-to-code bridge")
+    parser.add_argument("--discover-repos", action="store_true", help="Concurrently discover and rank arXiv papers and public GitHub repositories")
+    parser.add_argument("--repo-url", type=str, default=None, help="Public GitHub repository URL or owner/repo slug to convert to verified Python + Rust/Cedar defense code")
+    parser.add_argument("--evolves", action="store_true", help="Run ShinkaEvolve + OpenEvolve optimization via embedded arxiv-to-code bridge")
+    parser.add_argument("--evolve-mode", type=str, default="hybrid", choices=["hybrid", "shinka", "openevolve", "sequential", "parallel"], help="Evolution mode for --evolves/--autoresearch")
+    parser.add_argument("--rl", action="store_true", help="Run Dream-RSI + NextGen RL + RLVR-DAPO optimization")
+    parser.add_argument("--verify-formal", action="store_true", help="Run multi-prover Lean 4 / Lake formal verification with WDAC fallback")
+    parser.add_argument("--autoresearch-budget-sec", type=float, default=45.0, help="Wall-clock budget in seconds for --autoresearch")
+    parser.add_argument("--output-dir", type=str, default=None, help="Output directory for generated arxiv-to-code artifacts")
 
     args = parser.parse_args()
+
+    if args.autoresearch or args.discover_repos or args.repo_url or args.evolves or args.rl or args.verify_formal:
+        import arxiv_to_code_bridge
+        if args.autoresearch:
+            res = arxiv_to_code_bridge.run_oshoosi_topic_autoresearch(
+                topic=args.query,
+                arxiv_id=args.arxiv_id,
+                repo_url=args.repo_url,
+                budget_seconds=args.autoresearch_budget_sec,
+                output_dir=args.output_dir,
+                evolve_mode=args.evolve_mode,
+                enable_dream_rsi=True,
+                enable_nextgen_rl=True,
+                enable_rlvr_dapo=True,
+                run_provers=bool(args.verify_formal),
+            )
+            print(json.dumps(res, indent=2, default=str))
+            return
+        if args.repo_url:
+            res = arxiv_to_code_bridge.convert_github_repo_for_oshoosi(
+                repo_url=args.repo_url,
+                topic=args.query,
+                output_dir=args.output_dir,
+                evolve=bool(args.evolves),
+                evolve_mode=args.evolve_mode,
+                verify_formal_gate=bool(args.verify_formal),
+                run_formal_provers=bool(args.verify_formal),
+            )
+            print(json.dumps(res, indent=2, default=str))
+            return
+        if args.discover_repos:
+            res = arxiv_to_code_bridge.discover_papers_and_github_repos(
+                query=args.query,
+                max_papers=args.max_results,
+                max_repos=args.max_results,
+            )
+            print(json.dumps(res, indent=2, default=str))
+            return
+        res = arxiv_to_code_bridge.evolve_and_verify_oshoosi_defense(
+            arxiv_id=args.arxiv_id or "2608.15888",
+            evolve_mode=args.evolve_mode,
+            run_rl=bool(args.rl),
+            verify_formal=bool(args.verify_formal),
+            output_dir=args.output_dir,
+        )
+        print(json.dumps(res, indent=2, default=str))
+        return
 
     if args.test:
         success = run_self_test(args.server)
