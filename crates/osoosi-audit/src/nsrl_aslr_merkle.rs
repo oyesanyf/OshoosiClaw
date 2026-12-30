@@ -2797,6 +2797,83 @@ pub fn global_nsrl_aslr_guard() -> &'static Arc<NsrlAslrMerkleGuard> {
 // Unit Tests
 // ============================================================================
 
+// ============================================================================
+// Law 7: Topological Control-Flow Entropy & Hadamard Zero-Product Law
+// H(S_{k+1} | S_k, CFG) = 0  and  || T_runtime o \bar{A}_CFG ||_1 = 0
+// ============================================================================
+
+/// Verdict produced by `CfgHadamardZeroVerifier` under Law 7.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CfgHadamardVerdict {
+    /// True if and only if $\Vert T_{\text{runtime}} \circ \bar{A}_{\text{CFG}} \Vert_1 == 0$.
+    pub is_zero_violation: bool,
+    /// L1 norm of the Hadamard inner product between runtime transitions and the CFG complement $\bar{A}_{\text{CFG}}$.
+    pub hadamard_complement_l1_norm: usize,
+    /// Conditional topological entropy $H(S_{k+1} \mid S_k, \text{CFG})$ outside authorized CFG edges (must be 0.0).
+    pub unauthorized_topological_entropy: f64,
+    /// List of unauthorized `(source_rip, target_rip)` control-flow transfers (ROP/JOP/vtable hijack).
+    pub illegal_edges: Vec<(u64, u64)>,
+    /// Human-readable mathematical explanation.
+    pub rationale: String,
+}
+
+/// Law 7 Verifier: Enforces $\Vert T_{\text{runtime}} \circ \bar{A}_{\text{CFG}} \Vert_1 = 0$
+/// and $H(S_{k+1} \mid S_k, \text{CFG}) = 0$ to guarantee **Zero ROP/JOP Gadget Chains**.
+#[derive(Debug, Clone, Default)]
+pub struct CfgHadamardZeroVerifier;
+
+impl CfgHadamardZeroVerifier {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Evaluates the Hadamard inner product $\sum_{u,v} T_{\text{runtime}}(u, v) \cdot (1 - A_{\text{CFG}}(u, v))$
+    /// over a set of static CFG edges `authorized_cfg_edges` and observed runtime branch transitions `runtime_transitions`.
+    pub fn verify_runtime_transitions(
+        authorized_cfg_edges: &[(u64, u64)],
+        runtime_transitions: &[(u64, u64)],
+    ) -> CfgHadamardVerdict {
+        let cfg_set: std::collections::HashSet<(u64, u64)> =
+            authorized_cfg_edges.iter().copied().collect();
+
+        let mut illegal_edges = Vec::new();
+        for &(src, dst) in runtime_transitions {
+            if !cfg_set.contains(&(src, dst)) {
+                illegal_edges.push((src, dst));
+            }
+        }
+        illegal_edges.shrink_to_fit();
+
+        let hadamard_complement_l1_norm = illegal_edges.len();
+        let unauthorized_topological_entropy = if hadamard_complement_l1_norm == 0 {
+            0.0
+        } else {
+            (1.0 + hadamard_complement_l1_norm as f64).log2()
+        };
+        let is_zero_violation = hadamard_complement_l1_norm == 0;
+
+        let rationale = if is_zero_violation {
+            format!(
+                "[Law7-CFG-Hadamard-Zero]: ||T_runtime o ~A_CFG||_1 = 0 and H(S_{{k+1}}|S_k,CFG) = 0 across {} transitions",
+                runtime_transitions.len()
+            )
+        } else {
+            format!(
+                "[Law7-CFG-Hadamard-Veto]: ROP/JOP control-flow hijacking detected! ||T_runtime o ~A_CFG||_1 = {}, H_unauth = {:.3} bits",
+                hadamard_complement_l1_norm, unauthorized_topological_entropy
+            )
+        };
+
+        CfgHadamardVerdict {
+            is_zero_violation,
+            hadamard_complement_l1_norm,
+            unauthorized_topological_entropy,
+            illegal_edges,
+            rationale,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3540,82 +3617,5 @@ mod tests {
         assert_eq!(rop_verdict.hadamard_complement_l1_norm, 1);
         assert!(rop_verdict.unauthorized_topological_entropy > 0.0);
         assert_eq!(rop_verdict.illegal_edges, vec![(0x1040, 0x7FFF_DEAD)]);
-    }
-}
-
-// ============================================================================
-// Law 7: Topological Control-Flow Entropy & Hadamard Zero-Product Law
-// H(S_{k+1} | S_k, CFG) = 0  and  || T_runtime o \bar{A}_CFG ||_1 = 0
-// ============================================================================
-
-/// Verdict produced by `CfgHadamardZeroVerifier` under Law 7.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CfgHadamardVerdict {
-    /// True if and only if $\Vert T_{\text{runtime}} \circ \bar{A}_{\text{CFG}} \Vert_1 == 0$.
-    pub is_zero_violation: bool,
-    /// L1 norm of the Hadamard inner product between runtime transitions and the CFG complement $\bar{A}_{\text{CFG}}$.
-    pub hadamard_complement_l1_norm: usize,
-    /// Conditional topological entropy $H(S_{k+1} \mid S_k, \text{CFG})$ outside authorized CFG edges (must be 0.0).
-    pub unauthorized_topological_entropy: f64,
-    /// List of unauthorized `(source_rip, target_rip)` control-flow transfers (ROP/JOP/vtable hijack).
-    pub illegal_edges: Vec<(u64, u64)>,
-    /// Human-readable mathematical explanation.
-    pub rationale: String,
-}
-
-/// Law 7 Verifier: Enforces $\Vert T_{\text{runtime}} \circ \bar{A}_{\text{CFG}} \Vert_1 = 0$
-/// and $H(S_{k+1} \mid S_k, \text{CFG}) = 0$ to guarantee **Zero ROP/JOP Gadget Chains**.
-#[derive(Debug, Clone, Default)]
-pub struct CfgHadamardZeroVerifier;
-
-impl CfgHadamardZeroVerifier {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Evaluates the Hadamard inner product $\sum_{u,v} T_{\text{runtime}}(u, v) \cdot (1 - A_{\text{CFG}}(u, v))$
-    /// over a set of static CFG edges `authorized_cfg_edges` and observed runtime branch transitions `runtime_transitions`.
-    pub fn verify_runtime_transitions(
-        authorized_cfg_edges: &[(u64, u64)],
-        runtime_transitions: &[(u64, u64)],
-    ) -> CfgHadamardVerdict {
-        let cfg_set: std::collections::HashSet<(u64, u64)> =
-            authorized_cfg_edges.iter().copied().collect();
-
-        let mut illegal_edges = Vec::new();
-        for &(src, dst) in runtime_transitions {
-            if !cfg_set.contains(&(src, dst)) {
-                illegal_edges.push((src, dst));
-            }
-        }
-        illegal_edges.shrink_to_fit();
-
-        let hadamard_complement_l1_norm = illegal_edges.len();
-        let unauthorized_topological_entropy = if hadamard_complement_l1_norm == 0 {
-            0.0
-        } else {
-            (1.0 + hadamard_complement_l1_norm as f64).log2()
-        };
-        let is_zero_violation = hadamard_complement_l1_norm == 0;
-
-        let rationale = if is_zero_violation {
-            format!(
-                "[Law7-CFG-Hadamard-Zero]: ||T_runtime o ~A_CFG||_1 = 0 and H(S_{{k+1}}|S_k,CFG) = 0 across {} transitions",
-                runtime_transitions.len()
-            )
-        } else {
-            format!(
-                "[Law7-CFG-Hadamard-Veto]: ROP/JOP control-flow hijacking detected! ||T_runtime o ~A_CFG||_1 = {}, H_unauth = {:.3} bits",
-                hadamard_complement_l1_norm, unauthorized_topological_entropy
-            )
-        };
-
-        CfgHadamardVerdict {
-            is_zero_violation,
-            hadamard_complement_l1_norm,
-            unauthorized_topological_entropy,
-            illegal_edges,
-            rationale,
-        }
     }
 }

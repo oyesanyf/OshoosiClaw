@@ -148,72 +148,6 @@ pub fn shannon_entropy(s: &str) -> f64 {
         .sum()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_normal_domain() {
-        let result = analyze_domain("google.com");
-        assert_eq!(result.verdict, DnsVerdict::Allow);
-    }
-
-    #[test]
-    fn test_darknet_domain() {
-        let result = analyze_domain("hiddenservice.onion");
-        assert_eq!(result.verdict, DnsVerdict::Block);
-    }
-
-    #[test]
-    fn test_dga_domain() {
-        // Use a truly random-looking domain with many unique chars to guarantee entropy > 4.0
-        let result = analyze_domain("a8hd7gk2mxp9qw4zbtlvyne.com");
-        assert!(result.verdict == DnsVerdict::Block || result.verdict == DnsVerdict::Suspicious);
-        assert!(result.entropy > 3.5);
-    }
-
-    #[test]
-    fn test_tunneling_domain() {
-        let long_label = "a".repeat(60);
-        let domain = format!("{}.evil.com", long_label);
-        let result = analyze_domain(&domain);
-        assert_eq!(result.verdict, DnsVerdict::Block);
-    }
-
-    #[test]
-    fn test_entropy_calculation() {
-        // "aaaa" should have entropy 0 (all same char)
-        assert_eq!(shannon_entropy("aaaa"), 0.0);
-        // "abcd" should have entropy 2.0 (4 unique chars, uniform)
-        let e = shannon_entropy("abcd");
-        assert!((e - 2.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_law4_dns_martingale_zero_drift_detector_slow_drip_tunneling() {
-        let mut detector = DnsMartingaleDriftDetector::new(2.2, 0.45);
-        // Benign queries hovering around baseline mu_0 = 2.2 -> e-process stays < 10^6
-        for _ in 0..20 {
-            let v = detector.observe_domain_entropy("api.github.com", 2.1);
-            assert!(!v.ville_threshold_crossed);
-        }
-
-        // Slow-drip low-and-slow DNS exfiltration slightly above single-event threshold (e.g. entropy 3.35 < 3.5)
-        let mut triggered = false;
-        for i in 0..80 {
-            let v = detector.observe_domain_entropy(&format!("chunk{}.exfil.example.com", i), 3.35);
-            if v.ville_threshold_crossed {
-                triggered = true;
-                break;
-            }
-        }
-        assert!(
-            triggered,
-            "Slow-drip DNS entropy drift must cross Ville's inequality e-process threshold 10^6"
-        );
-    }
-}
-
 /// Verdict from Law 4 Doob-Meyer Martingale Zero-Drift & Ville's Inequality ($E_t \ge 1/\alpha$).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DnsMartingaleDriftVerdict {
@@ -281,5 +215,71 @@ impl DnsMartingaleDriftDetector {
             ville_e_process_value: self.e_process,
             ville_threshold_crossed: self.e_process >= self.ville_threshold,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normal_domain() {
+        let result = analyze_domain("google.com");
+        assert_eq!(result.verdict, DnsVerdict::Allow);
+    }
+
+    #[test]
+    fn test_darknet_domain() {
+        let result = analyze_domain("hiddenservice.onion");
+        assert_eq!(result.verdict, DnsVerdict::Block);
+    }
+
+    #[test]
+    fn test_dga_domain() {
+        // Use a truly random-looking domain with many unique chars to guarantee entropy > 4.0
+        let result = analyze_domain("a8hd7gk2mxp9qw4zbtlvyne.com");
+        assert!(result.verdict == DnsVerdict::Block || result.verdict == DnsVerdict::Suspicious);
+        assert!(result.entropy > 3.5);
+    }
+
+    #[test]
+    fn test_tunneling_domain() {
+        let long_label = "a".repeat(60);
+        let domain = format!("{}.evil.com", long_label);
+        let result = analyze_domain(&domain);
+        assert_eq!(result.verdict, DnsVerdict::Block);
+    }
+
+    #[test]
+    fn test_entropy_calculation() {
+        // "aaaa" should have entropy 0 (all same char)
+        assert_eq!(shannon_entropy("aaaa"), 0.0);
+        // "abcd" should have entropy 2.0 (4 unique chars, uniform)
+        let e = shannon_entropy("abcd");
+        assert!((e - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_law4_dns_martingale_zero_drift_detector_slow_drip_tunneling() {
+        let mut detector = DnsMartingaleDriftDetector::new(2.2, 0.45);
+        // Benign queries hovering around baseline mu_0 = 2.2 -> e-process stays < 10^6
+        for _ in 0..20 {
+            let v = detector.observe_domain_entropy("api.github.com", 2.1);
+            assert!(!v.ville_threshold_crossed);
+        }
+
+        // Slow-drip low-and-slow DNS exfiltration slightly above single-event threshold (e.g. entropy 3.35 < 3.5)
+        let mut triggered = false;
+        for i in 0..80 {
+            let v = detector.observe_domain_entropy(&format!("chunk{}.exfil.example.com", i), 3.35);
+            if v.ville_threshold_crossed {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(
+            triggered,
+            "Slow-drip DNS entropy drift must cross Ville's inequality e-process threshold 10^6"
+        );
     }
 }
