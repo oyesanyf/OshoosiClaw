@@ -8,7 +8,10 @@
   "auto_seal": false,
   "selected_variables": [
     "GEMINI_API_KEY",
-    "HF_TOKEN"
+    "HF_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GITHUB_TOKEN"
   ],
   "excluded_variables": [],
   "watcher_enabled": false,
